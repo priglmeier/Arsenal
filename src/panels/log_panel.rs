@@ -3,8 +3,9 @@
 use egui::{RichText, TextEdit, Ui};
 
 use crate::logfiles::FILES;
+use crate::logfilter::Filter;
 use crate::server::{LineKind, LogLine};
-use crate::state::{AppState, LogView};
+use crate::state::{AppState, LogCacheKey, LogView};
 
 /// The server marks its lines like `SCRIPT (W):`, `RESOURCES (E):` and `ENGINE (F):`.
 fn is_error(line: &LogLine) -> bool {
@@ -31,14 +32,34 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     });
 
     let view = state.ui.log_view;
+
+    // Parse the filter text once per change (a regular expression is compiled here).
+    if state.ui.log_cache.parsed.is_none() || state.ui.log_cache.parsed_text != state.ui.log_filter {
+        state.ui.log_cache.parsed = Some(Filter::parse(&state.ui.log_filter));
+        state.ui.log_cache.parsed_text = state.ui.log_filter.clone();
+    }
+    let filter_error = state
+        .ui
+        .log_cache
+        .parsed
+        .as_ref()
+        .and_then(|f| f.error().map(str::to_string));
+
     let mut copy = false;
     let mut clear = false;
     ui.horizontal_wrapped(|ui| {
-        ui.add(
+        let response = ui.add(
             TextEdit::singleline(&mut state.ui.log_filter)
                 .hint_text("Filter...")
                 .desired_width(200.0),
         );
+        let response = response.on_hover_text(FILTER_HELP);
+        if let Some(reason) = &filter_error {
+            let color = ui.visuals().error_fg_color;
+            ui.painter()
+                .rect_stroke(response.rect, 3.0, egui::Stroke::new(1.5, color));
+            response.on_hover_text(format!("Invalid regular expression: {reason}"));
+        }
         ui.checkbox(&mut state.ui.log_problems_only, "Warnings and Errors Only");
         ui.checkbox(&mut state.ui.log_autoscroll, "Auto-scroll")
             .on_hover_text("Follow new lines. Scrolling up pauses it; scroll back to the end to follow again.");
@@ -77,20 +98,36 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
         ui.output_mut(|o| o.copied_text = text);
     }
 
-    let filter = state.ui.log_filter.trim().to_string();
     let problems_only = state.ui.log_problems_only;
-    let lines: Vec<&LogLine> = source
-        .iter()
-        .filter(|l| !problems_only || is_problem(l))
-        .filter(|l| contains_ignore_case(&l.text, &filter))
-        .collect();
+    let key = LogCacheKey {
+        view,
+        filter: state.ui.log_filter.clone(),
+        problems_only,
+        len: source.len(),
+        first: source.front().map(|l| l.text.clone()).unwrap_or_default(),
+        last: source.back().map(|l| l.text.clone()).unwrap_or_default(),
+    };
+    if state.ui.log_cache.key.as_ref() != Some(&key) {
+        let parsed = state.ui.log_cache.parsed.take().unwrap_or(Filter::Empty);
+        let indices: Vec<usize> = source
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !problems_only || is_problem(l))
+            .filter(|(_, l)| parsed.matches(&l.text))
+            .map(|(i, _)| i)
+            .collect();
+        state.ui.log_cache.parsed = Some(parsed);
+        state.ui.log_cache.indices = indices;
+        state.ui.log_cache.key = Some(key);
+    }
+    let indices = &state.ui.log_cache.indices;
 
     let error_color = ui.visuals().error_fg_color;
     let warn_color = ui.visuals().warn_fg_color;
     let system_color = ui.visuals().hyperlink_color;
     let autoscroll = state.ui.log_autoscroll;
 
-    if lines.is_empty() {
+    if indices.is_empty() {
         ui.weak("Nothing to show.");
     } else {
         // The toolbar above stays put; only the lines below scroll. With Auto-scroll on, the
@@ -103,8 +140,9 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
             .id_source(("log_scroll", view.label()))
             .auto_shrink([false, false])
             .stick_to_bottom(autoscroll)
-            .show_rows(ui, row_height, lines.len(), |ui, range| {
-                for line in &lines[range] {
+            .show_rows(ui, row_height, indices.len(), |ui, range| {
+                for &index in &indices[range] {
+                    let line = &source[index];
                     let mut text = RichText::new(&line.text).monospace();
                     if line.kind == LineKind::System {
                         text = text.color(system_color);
@@ -126,26 +164,4 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     }
 }
 
-/// Case-insensitive "contains" without building a lowercase copy of every line each frame.
-fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
-    let needle = needle.as_bytes();
-    if needle.is_empty() {
-        return true;
-    }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::contains_ignore_case;
-
-    #[test]
-    fn filter_ignores_case_and_allows_empty() {
-        assert!(contains_ignore_case("Session Restored", "restored"));
-        assert!(contains_ignore_case("Session Restored", ""));
-        assert!(!contains_ignore_case("abc", "abcd"));
-    }
-}
+const FILTER_HELP: &str = "Words must all appear (AND). Use | or OR for either, -word or NOT word to exclude,\n\"quotes\" for a phrase, and /regex/ for a regular expression. Not case-sensitive.";

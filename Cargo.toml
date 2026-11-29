@@ -1,6 +1,6 @@
 [package]
 name = "arsenal"
-version = "0.10.14"
+version = "0.11.0"
 edition = "2021"
 description = "Arsenal - Arma Reforger Server Launcher"
 license = "MIT"
@@ -22,7 +22,17 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 # Reads the Workshop scenario list of each enabled mod.
 ureq = "2"
 
+# Regular expressions for the Log filter (/pattern/).
+regex = "1"
+
 anyhow = "1.0"
 chrono = "0.4"
 directories = "5"
 rfd = "0.14"
+
+# Release builds: smaller and faster. Works on any CPU, so the downloads stay compatible.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -327,10 +327,12 @@ pub fn list_scenarios(
 ) -> Receiver<ScenarioReport> {
     let (result_tx, result_rx) = mpsc::channel();
     thread::spawn(move || {
+        // The Workshop lookups run in parallel (a few at a time) while the server lists the base game.
+        let lookups = thread::spawn(move || workshop_lookups(&mods));
         let mut report = run_list_scenarios(&exe, &extra_args);
-        // The server only prints base-game scenarios, so ask the Workshop about each mod too.
-        for (id, name) in &mods {
-            match workshop_scenarios(id, name) {
+        // The server only prints base-game scenarios, so add what the Workshop lists for each mod.
+        for (id, name, result) in lookups.join().unwrap_or_default() {
+            match result {
                 Ok(list) => {
                     report
                         .workshop_notes
@@ -347,6 +349,28 @@ pub fn list_scenarios(
         let _ = result_tx.send(report);
     });
     result_rx
+}
+
+/// Looks up every mod on the Workshop, up to 6 at a time, and returns the results in mod order.
+fn workshop_lookups(mods: &[(String, String)]) -> Vec<(String, String, Result<Vec<String>, String>)> {
+    const AT_ONCE: usize = 6;
+    let mut out = Vec::with_capacity(mods.len());
+    for batch in mods.chunks(AT_ONCE) {
+        let results: Vec<_> = thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|(id, name)| scope.spawn(move || workshop_scenarios(id, name)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("lookup crashed".to_string())))
+                .collect()
+        });
+        for ((id, name), result) in batch.iter().zip(results) {
+            out.push((id.clone(), name.clone(), result));
+        }
+    }
+    out
 }
 
 fn run_list_scenarios(exe: &Path, extra_args: &[String]) -> ScenarioReport {

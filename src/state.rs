@@ -105,6 +105,8 @@ pub struct UiState {
     pub log_filter: String,
     pub log_autoscroll: bool,
     pub log_problems_only: bool,
+    /// The filtered line numbers of the log on screen, rebuilt only when something changed.
+    pub log_cache: LogCache,
 
     /// Save points found in the `.save` folder, and which folder they were read from.
     pub saves: Vec<paths::SavePoint>,
@@ -112,6 +114,26 @@ pub struct UiState {
 
     /// The picture shown in the About window, loaded the first time it is needed.
     pub about_image: Option<egui::TextureHandle>,
+}
+
+/// Remembers which log lines passed the filter, so the whole log is not searched every frame.
+#[derive(Default)]
+pub struct LogCache {
+    pub key: Option<LogCacheKey>,
+    pub indices: Vec<usize>,
+    /// The filter text that `parsed` was built from, so a regex is compiled once, not every frame.
+    pub parsed_text: String,
+    pub parsed: Option<crate::logfilter::Filter>,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct LogCacheKey {
+    pub view: LogView,
+    pub filter: String,
+    pub problems_only: bool,
+    pub len: usize,
+    pub first: String,
+    pub last: String,
 }
 
 pub struct AppState {

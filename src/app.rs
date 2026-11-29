@@ -347,7 +347,14 @@ impl eframe::App for ArsenalApp {
         windows::show_all(&mut self.state, ctx);
 
         // Keep the log and process status fresh even when the user is idle.
-        let interval = if self.state.server.is_running() { 100 } else { 500 };
+        // Slow down when the window is in the background; nobody is watching it then.
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let interval = match (self.state.server.is_running(), focused) {
+            (true, true) => 100,
+            (true, false) => 500,
+            (false, true) => 500,
+            (false, false) => 1000,
+        };
         ctx.request_repaint_after(Duration::from_millis(interval));
     }
 

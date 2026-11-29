@@ -146,10 +146,6 @@ impl LogFiles {
         self.root.as_deref()
     }
 
-    pub fn dir(&self) -> Option<&Path> {
-        self.dir.as_deref()
-    }
-
     /// The path of one of the followed files, if a log folder has been found.
     pub fn file_path(&self, index: usize) -> Option<PathBuf> {
         self.dir.as_ref().map(|dir| dir.join(FILES[index].1))

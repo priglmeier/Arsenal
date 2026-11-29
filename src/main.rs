@@ -12,6 +12,7 @@ mod cli;
 mod config;
 mod launch;
 mod logfiles;
+mod logfilter;
 mod metrics;
 mod panels;
 mod paths;
