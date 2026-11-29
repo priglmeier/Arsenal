@@ -201,7 +201,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "arsenal"
-version = "0.10.14"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -209,6 +209,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_dock",
+ "regex",
  "rfd",
  "serde",
  "serde_json",
