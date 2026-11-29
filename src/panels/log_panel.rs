@@ -57,7 +57,7 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
         if let Some(reason) = &filter_error {
             let color = ui.visuals().error_fg_color;
             ui.painter()
-                .rect_stroke(response.rect, 3.0, egui::Stroke::new(1.5, color));
+                .rect_stroke(response.rect, 3.0, egui::Stroke::new(1.5_f32, color));
             response.on_hover_text(format!("Invalid regular expression: {reason}"));
         }
         ui.checkbox(&mut state.ui.log_problems_only, "Warnings and Errors Only");

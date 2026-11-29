@@ -11,7 +11,7 @@ use regex::{Regex, RegexBuilder};
 
 /// One word or phrase, with whether it must be absent.
 #[derive(Debug, Clone, PartialEq)]
-struct Term {
+pub struct Term {
     text: String,
     negated: bool,
 }
@@ -86,10 +86,6 @@ impl Filter {
             Filter::Invalid(reason) => Some(reason),
             _ => None,
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        matches!(self, Filter::Empty | Filter::Invalid(_))
     }
 
     pub fn matches(&self, line: &str) -> bool {
