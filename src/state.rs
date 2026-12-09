@@ -154,6 +154,8 @@ pub struct AppState {
 
     scenario_rx: Option<Receiver<server::ScenarioReport>>,
     restart_after_stop: bool,
+    /// The server program last checked for an already-running copy.
+    attach_checked_for: Option<PathBuf>,
     restart_at: Option<Instant>,
     last_scheduled_restart: Option<chrono::NaiveDate>,
 }
@@ -202,6 +204,7 @@ impl AppState {
             quit_now: false,
             scenario_rx: None,
             restart_after_stop: false,
+            attach_checked_for: None,
             restart_at: None,
             last_scheduled_restart: None,
         };
@@ -460,6 +463,32 @@ impl AppState {
         }
     }
 
+    /// Looks for a server that is already running (for example after Arsenal crashed or was
+    /// closed) and takes it over. Checked once for each server program path.
+    fn attach_to_running_server(&mut self) {
+        if self.server.is_running() {
+            return;
+        }
+        let Some(exe) = self.server_exe() else {
+            return;
+        };
+        if self.attach_checked_for.as_ref() == Some(&exe) {
+            return;
+        }
+        self.attach_checked_for = Some(exe.clone());
+        let found = server::find_running(&exe);
+        if let Some(first) = found.first() {
+            self.server.attach(first);
+            if found.len() > 1 {
+                self.server.push_system(format!(
+                    "{} copies of the server are running; attached to the oldest.",
+                    found.len()
+                ));
+            }
+            self.set_status(format!("Attached to the running server (PID {})", first.pid), false);
+        }
+    }
+
     pub fn stop_server(&mut self) {
         self.restart_at = None;
         self.restart_after_stop = false;
@@ -593,6 +622,7 @@ impl AppState {
     /// Called once per frame before the UI is drawn.
     pub fn tick(&mut self) {
         self.issues = validate::validate(&self.config);
+        self.attach_to_running_server();
         self.metrics.update(self.server.pid());
         let logs_root = self.logs_root();
         self.logfiles.set_root(logs_root);

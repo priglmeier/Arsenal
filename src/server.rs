@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::launch::display_arg;
 
@@ -45,8 +46,22 @@ pub enum ServerEvent {
     },
 }
 
+/// A server that was already running when Arsenal started, so Arsenal did not launch it.
+struct Attached {
+    pid: u32,
+    sys: System,
+}
+
+/// A running server process found on this computer.
+pub struct RunningServer {
+    pub pid: u32,
+    /// Seconds since the Unix epoch when the process started.
+    pub start_time: u64,
+}
+
 pub struct ServerProcess {
     child: Option<Child>,
+    attached: Option<Attached>,
     tx: Sender<LogLine>,
     rx: Receiver<LogLine>,
     pub log: VecDeque<LogLine>,
@@ -66,6 +81,7 @@ impl ServerProcess {
         let (tx, rx) = mpsc::channel();
         Self {
             child: None,
+            attached: None,
             tx,
             rx,
             log: VecDeque::new(),
@@ -76,15 +92,49 @@ impl ServerProcess {
     }
 
     pub fn is_running(&self) -> bool {
-        self.child.is_some()
+        self.child.is_some() || self.attached.is_some()
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
+        match (&self.child, &self.attached) {
+            (Some(child), _) => Some(child.id()),
+            (None, Some(attached)) => Some(attached.pid),
+            (None, None) => None,
+        }
+    }
+
+    /// True when the server was found already running rather than started by Arsenal.
+    pub fn is_attached(&self) -> bool {
+        self.attached.is_some()
+    }
+
+    /// Takes over a server that is already running, so it shows and behaves like one Arsenal started.
+    pub fn attach(&mut self, found: &RunningServer) {
+        if self.is_running() {
+            return;
+        }
+        self.attached = Some(Attached {
+            pid: found.pid,
+            sys: System::new(),
+        });
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let age = Duration::from_secs(now.saturating_sub(found.start_time));
+        self.started_at = Instant::now().checked_sub(age).or_else(|| Some(Instant::now()));
+        self.stop_requested = false;
+        self.kill_deadline = None;
+        self.push_system(format!(
+            "Found a server that was already running (PID {}). Attached to it.",
+            found.pid
+        ));
+        self.push_system(
+            "Output from before this point is not available here; the Console, Error and Script views read the server's log files.",
+        );
     }
 
     pub fn start(&mut self, exe: &Path, args: &[String]) -> Result<()> {
-        if self.child.is_some() {
+        if self.is_running() {
             bail!("The server is already running");
         }
         let exe = std::path::absolute(exe)
@@ -122,7 +172,7 @@ impl ServerProcess {
     /// Asks the server to stop. On Linux this sends SIGTERM and falls back to a hard
     /// kill after 15 seconds; on Windows the process is terminated immediately.
     pub fn stop(&mut self) {
-        if self.child.is_none() {
+        if !self.is_running() {
             return;
         }
         self.stop_requested = true;
@@ -142,6 +192,8 @@ impl ServerProcess {
         {
             if let Some(child) = self.child.as_mut() {
                 let _ = child.kill();
+            } else if let Some(attached) = self.attached.as_mut() {
+                kill_attached(attached);
             }
         }
     }
@@ -156,9 +208,15 @@ impl ServerProcess {
             if Instant::now() > deadline {
                 if let Some(child) = self.child.as_mut() {
                     let _ = child.kill();
+                } else if let Some(attached) = self.attached.as_mut() {
+                    kill_attached(attached);
                 }
                 self.kill_deadline = None;
             }
+        }
+
+        if self.attached.is_some() {
+            return self.poll_attached();
         }
 
         let status = match self.child.as_mut() {
@@ -187,6 +245,34 @@ impl ServerProcess {
         }
     }
 
+    /// Checks whether an attached server is still running. Its exit status is not available.
+    fn poll_attached(&mut self) -> ServerEvent {
+        let alive = match self.attached.as_mut() {
+            Some(attached) => {
+                let pid = Pid::from_u32(attached.pid);
+                attached.sys.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[pid]),
+                    true,
+                    ProcessRefreshKind::nothing(),
+                );
+                attached.sys.process(pid).is_some()
+            }
+            None => return ServerEvent::None,
+        };
+        if alive {
+            return ServerEvent::None;
+        }
+        self.attached = None;
+        self.started_at = None;
+        self.kill_deadline = None;
+        let requested = std::mem::take(&mut self.stop_requested);
+        self.push_system("Server exited (the exit status is not available for an attached server)");
+        ServerEvent::Exited {
+            success: true,
+            requested,
+        }
+    }
+
     pub fn clear_log(&mut self) {
         self.log.clear();
     }
@@ -206,6 +292,7 @@ impl ServerProcess {
     }
 }
 
+// An attached server is left running when Arsenal closes, because Arsenal did not start it.
 impl Drop for ServerProcess {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
@@ -213,6 +300,66 @@ impl Drop for ServerProcess {
             let _ = child.wait();
         }
     }
+}
+
+/// Ends an attached process immediately.
+fn kill_attached(attached: &mut Attached) {
+    let pid = Pid::from_u32(attached.pid);
+    attached.sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    if let Some(process) = attached.sys.process(pid) {
+        process.kill();
+    }
+}
+
+/// Finds running copies of the server program at `exe`, oldest first.
+pub fn find_running(exe: &Path) -> Vec<RunningServer> {
+    let wanted_path = normalized(exe);
+    let wanted_name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if wanted_name.is_empty() {
+        return Vec::new();
+    }
+
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+
+    let mut found: Vec<RunningServer> = sys
+        .processes()
+        .values()
+        .filter(|process| match process.exe() {
+            Some(path) => normalized(path) == wanted_path,
+            // The path can be hidden from us; fall back to the program name.
+            None => name_matches(&process.name().to_string_lossy().to_lowercase(), &wanted_name),
+        })
+        .map(|process| RunningServer {
+            pid: process.pid().as_u32(),
+            start_time: process.start_time(),
+        })
+        .collect();
+    found.sort_by_key(|f| f.start_time);
+    found
+}
+
+/// A comparable form of a path: resolved when possible, lower case, forward slashes.
+fn normalized(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy().to_lowercase().replace('\\', "/");
+    text.trim_start_matches("//?/").to_string()
+}
+
+/// Program names match exactly, except that Linux cuts them to 15 characters.
+fn name_matches(got: &str, wanted: &str) -> bool {
+    got == wanted || (got.len() == 15 && wanted.starts_with(got))
 }
 
 #[cfg(windows)]
@@ -542,5 +689,22 @@ mod workshop_tests {
                 "{D90CF0E8ECDD7D7D}Missions/B.conf".to_string()
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    #[test]
+    fn program_names_match_even_when_linux_cuts_them() {
+        assert!(name_matches("armareforgerserver", "armareforgerserver"));
+        assert!(name_matches("armareforgerserv", "armareforgerserver"));
+        assert!(!name_matches("otherprogram", "armareforgerserver"));
+    }
+
+    #[test]
+    fn a_missing_program_finds_nothing() {
+        assert!(find_running(Path::new("/definitely/not/a/real/server-program")).is_empty());
     }
 }
