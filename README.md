@@ -5,9 +5,11 @@ dedicated server (Windows and Linux). It edits the server's JSON config, builds 
 launch parameters, starts and stops the server, and shows its logs and CPU/RAM use.
 
 ## Build
-
+Linux
 ```
 cargo build --release
+```
+Windows
 ```
 cargo build --release --target x86_64-pc-windows-gnu
 
