@@ -9,6 +9,9 @@ launch parameters, starts and stops the server, and shows its logs and CPU/RAM u
 ```
 cargo build --release
 ```
+cargo build --release --target x86_64-pc-windows-gnu
+
+```
 
 The program is `target/release/arsenal` (`arsenal.exe` on Windows).
 
