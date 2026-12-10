@@ -28,16 +28,34 @@ fn main() -> eframe::Result<()> {
         std::process::exit(code);
     }
 
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Arsenal")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    // Windows: draw with Direct3D 12 instead of OpenGL. The NVIDIA OpenGL driver 610.88
+    // (nvoglv64.dll) ends the program. Linux keeps OpenGL.
+    #[cfg(windows)]
+    {
+        options.renderer = eframe::Renderer::Wgpu;
+        options.wgpu_options.supported_backends = eframe::wgpu::Backends::DX12;
+    }
+
+    let result = eframe::run_native(
         "Arsenal",
         options,
         Box::new(|cc| Box::new(app::ArsenalApp::new(cc))),
-    )
+    );
+    // Release builds on Windows have no console, so show why Arsenal could not start.
+    if let Err(err) = &result {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Arsenal could not start")
+            .set_description(err.to_string())
+            .show();
+    }
+    result
 }

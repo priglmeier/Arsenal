@@ -30,6 +30,13 @@ chrono = "0.4"
 directories = "5"
 rfd = "0.14"
 
+# On Windows Arsenal draws with Direct3D 12 through wgpu instead of OpenGL, because the
+# NVIDIA OpenGL driver 610.88 crashes (nvoglv64.dll). eframe turns off wgpu's Direct3D 12
+# support, so it is turned back on here. Linux keeps OpenGL.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.27.2", features = ["wgpu"] }
+wgpu = { version = "0.19", features = ["dx12"] }
+
 # Release builds: smaller and faster. Works on any CPU, so the downloads stay compatible.
 [profile.release]
 opt-level = 3
