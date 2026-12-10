@@ -103,11 +103,6 @@ impl ServerProcess {
         }
     }
 
-    /// True when the server was found already running rather than started by Arsenal.
-    pub fn is_attached(&self) -> bool {
-        self.attached.is_some()
-    }
-
     /// Takes over a server that is already running, so it shows and behaves like one Arsenal started.
     pub fn attach(&mut self, found: &RunningServer) {
         if self.is_running() {

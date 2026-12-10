@@ -77,6 +77,13 @@ impl LogView {
     }
 }
 
+/// The two mod lists in the Mods panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModList {
+    Library,
+    Enabled,
+}
+
 #[derive(Default)]
 pub struct UiState {
     pub log_view: LogView,
@@ -86,6 +93,8 @@ pub struct UiState {
     pub sel_enabled: BTreeSet<usize>,
     /// Row a Shift-click range starts from.
     pub sel_anchor: Option<usize>,
+    /// The mod list the arrow, Page Up/Down, Home and End keys work in: the one last clicked.
+    pub mods_key_list: Option<ModList>,
     pub mod_editor: Option<ModEditor>,
 
     pub show_scenarios: bool,

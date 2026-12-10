@@ -296,7 +296,8 @@ impl TabViewer for Viewer<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         match tab {
             // The log has its own scroll area below a fixed toolbar, so it can follow new lines.
-            Tab::Log => panels::show(self.state, ui, *tab),
+            // The Mods lists scroll on their own and keep their buttons in view below them.
+            Tab::Log | Tab::Mods => panels::show(self.state, ui, *tab),
             _ => {
                 egui::ScrollArea::vertical()
                     .id_source(("panel_scroll", tab.title()))
