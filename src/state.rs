@@ -16,6 +16,7 @@ use crate::metrics::Metrics;
 use crate::paths;
 use crate::server::{self, ServerEvent, ServerProcess, SERVER_EXE};
 use crate::settings::AppSettings;
+use crate::share::ShareControl;
 
 pub struct StatusMsg {
     pub text: String,
@@ -157,6 +158,8 @@ pub struct AppState {
     pub issues: Vec<Issue>,
     pub status: Option<StatusMsg>,
     pub ui: UiState,
+    /// The sharing service, as shown on the Pesticide tab.
+    pub share: ShareControl,
 
     pub confirm: Option<PendingAction>,
     pub quit_now: bool,
@@ -209,6 +212,7 @@ impl AppState {
             issues,
             status,
             ui,
+            share: ShareControl::default(),
             confirm: None,
             quit_now: false,
             scenario_rx: None,
@@ -380,6 +384,17 @@ impl AppState {
     /// Points `-profile` and `-logsDir` at `saves` and `saves/logs` under the server
     /// folder and turns them on. With `overwrite` false, a parameter that is already switched
     /// on with a value is left alone. Returns true when anything was changed.
+    /// The `-profile` value, when it is a full path.
+    pub fn profile_arg(&self) -> Option<PathBuf> {
+        self.settings
+            .launch
+            .params
+            .get("-profile")
+            .filter(|p| p.enabled)
+            .map(|p| PathBuf::from(p.value.trim()))
+            .filter(|p| p.is_absolute())
+    }
+
     /// The folder the server writes its logs into, from the `-profile` and `-logsDir` settings.
     /// `None` until a full `-profile` path is set.
     pub fn logs_root(&self) -> Option<PathBuf> {

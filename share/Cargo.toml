@@ -1,0 +1,15 @@
+[package]
+name = "arsenal-share"
+version = "0.1.0"
+edition = "2021"
+description = "Arsenal Share - moves Pesticide changes between Arma Reforger servers"
+license = "MIT"
+
+# Standard library only, so it builds the same way on Windows and Linux.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

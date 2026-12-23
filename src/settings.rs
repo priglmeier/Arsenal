@@ -19,6 +19,40 @@ pub enum ThemeChoice {
     System,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ShareRole {
+    #[default]
+    Member,
+    Master,
+}
+
+/// Settings for sharing Pesticide changes with other servers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShareSettings {
+    /// The Pesticide folder. Empty means `<-profile>/profile/Pesticide`, when that exists.
+    pub folder: String,
+    /// This server's name in the group, such as "MSTP-Taconite".
+    pub server_id: String,
+    pub role: ShareRole,
+    /// Master only: where to listen.
+    pub listen: String,
+    /// Member only: the master's address.
+    pub master: String,
+}
+
+impl Default for ShareSettings {
+    fn default() -> Self {
+        Self {
+            folder: String::new(),
+            server_id: String::new(),
+            role: ShareRole::Member,
+            listen: "0.0.0.0:7420".to_string(),
+            master: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -32,6 +66,7 @@ pub struct AppSettings {
     /// Scenario IDs found by the last "Reload Scenarios".
     pub scenarios: Vec<String>,
     pub launch: LaunchOptions,
+    pub share: ShareSettings,
     /// Saved window layout. Kept as raw JSON so an unreadable layout never costs the other settings.
     pub dock: Option<Value>,
 }

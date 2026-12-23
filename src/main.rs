@@ -17,6 +17,7 @@ mod metrics;
 mod panels;
 mod paths;
 mod server;
+mod share;
 mod settings;
 mod state;
 mod theme;

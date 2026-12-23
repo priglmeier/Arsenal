@@ -204,6 +204,7 @@ name = "arsenal"
 version = "0.11.1"
 dependencies = [
  "anyhow",
+ "arsenal-share",
  "chrono",
  "directories",
  "eframe",
@@ -217,6 +218,10 @@ dependencies = [
  "ureq",
  "wgpu",
 ]
+
+[[package]]
+name = "arsenal-share"
+version = "0.1.0"
 
 [[package]]
 name = "as-raw-xcb-connection"

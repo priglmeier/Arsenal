@@ -28,7 +28,7 @@ fn default_dock() -> DockState<Tab> {
     let [top, _bottom] = surface.split_below(
         NodeIndex::root(),
         0.62,
-        vec![Tab::Log, Tab::Launch, Tab::Problems],
+        vec![Tab::Log, Tab::Launch, Tab::Problems, Tab::Pesticide],
     );
     let [_mods, _settings] = surface.split_right(
         top,

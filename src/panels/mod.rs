@@ -9,6 +9,7 @@ mod launch_panel;
 mod log_panel;
 mod metrics;
 mod mods;
+mod pesticide;
 mod problems;
 mod server_panels;
 mod widgets;
@@ -26,10 +27,11 @@ pub enum Tab {
     Launch,
     Log,
     Problems,
+    Pesticide,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 10] = [
+    pub const ALL: [Tab; 11] = [
         Tab::Metrics,
         Tab::Mods,
         Tab::Server,
@@ -40,6 +42,7 @@ impl Tab {
         Tab::Launch,
         Tab::Log,
         Tab::Problems,
+        Tab::Pesticide,
     ];
 
     pub fn title(self) -> &'static str {
@@ -54,6 +57,7 @@ impl Tab {
             Tab::Launch => "Launch Options",
             Tab::Log => "Log",
             Tab::Problems => "Problems",
+            Tab::Pesticide => "Pesticide",
         }
     }
 }
@@ -71,5 +75,6 @@ pub fn show(state: &mut AppState, ui: &mut Ui, tab: Tab) {
         Tab::Launch => launch_panel::ui(state, ui),
         Tab::Log => log_panel::ui(state, ui),
         Tab::Problems => problems::ui(state, ui),
+        Tab::Pesticide => pesticide::ui(state, ui),
     }
 }
