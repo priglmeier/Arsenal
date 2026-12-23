@@ -39,6 +39,8 @@ pub struct ShareSettings {
     pub listen: String,
     /// Member only: the master's address.
     pub master: String,
+    /// Member only: the one-time join code from the master. Used once.
+    pub code: String,
 }
 
 impl Default for ShareSettings {
@@ -49,6 +51,7 @@ impl Default for ShareSettings {
             role: ShareRole::Member,
             listen: "0.0.0.0:7420".to_string(),
             master: String::new(),
+            code: String::new(),
         }
     }
 }

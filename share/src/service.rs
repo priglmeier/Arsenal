@@ -7,17 +7,19 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::allowed::Allowed;
 use crate::change::Change;
+use crate::commands::{self, Command};
 use crate::files::{inbox_text, read_outbox, share_dir, write_inbox, INBOX};
 use crate::net::LineConn;
-use crate::status::{Status, StatusInfo};
+use crate::status::{now_seconds, Status, StatusInfo};
 
 #[derive(Clone, Debug)]
 pub enum Role {
@@ -32,6 +34,8 @@ pub struct Config {
     pub folder: PathBuf,
     pub server_id: String,
     pub role: Role,
+    /// Member only: the one-time code from the master. Used once, when there is no key yet.
+    pub join_code: String,
 }
 
 impl Role {
@@ -154,6 +158,25 @@ fn stopping(stop: &AtomicBool, status: &Status) -> bool {
 
 // ----- master -----
 
+/// Remembers recent wrong join codes, so a guesser is slowed down.
+#[derive(Default)]
+struct FailLog(Mutex<Vec<Instant>>);
+
+impl FailLog {
+    const WINDOW: Duration = Duration::from_secs(60);
+    const LIMIT: usize = 5;
+
+    fn blocked(&self) -> bool {
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|t| t.elapsed() < Self::WINDOW);
+        list.len() >= Self::LIMIT
+    }
+
+    fn add(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(Instant::now());
+    }
+}
+
 fn run_master(
     config: &Config,
     listen: &str,
@@ -171,9 +194,12 @@ fn run_master(
     let ledger = Arc::new(Mutex::new(Ledger::open(
         share_dir(&config.folder).join("ledger.txt"),
     )));
+    let allowed = Arc::new(Mutex::new(Allowed::load(&config.folder)));
+    let fails = Arc::new(FailLog::default());
     let me = config.server_id.clone();
     let mut last_inbox = String::new();
     let mut last_status = Instant::now() - Duration::from_secs(10);
+    let mut last_saved = String::new();
 
     loop {
         if stopping(stop, status) {
@@ -184,14 +210,39 @@ fn run_master(
         match listener.accept() {
             Ok((stream, _)) => {
                 let ledger = Arc::clone(&ledger);
+                let allowed = Arc::clone(&allowed);
+                let fails = Arc::clone(&fails);
                 let stop = Arc::clone(stop);
+                let folder = config.folder.clone();
                 let me = me.clone();
                 thread::spawn(move || {
-                    let _ = serve_member(stream, &ledger, &stop, &me);
+                    let _ = serve_member(stream, &ledger, &allowed, &fails, &folder, &stop, &me);
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(err) => return Err(format!("Listening failed: {err}")),
+        }
+
+        // Requests from Arsenal, and the saved list of allowed servers.
+        {
+            let mut list = allowed.lock().map_err(|_| "Allowed list lock failed".to_string())?;
+            let now = now_seconds();
+            for command in commands::take(&config.folder) {
+                match command {
+                    Command::Add(name) => {
+                        // A refused name shows nowhere else, so Arsenal checks it first.
+                        let _ = list.add_code(&name, now);
+                    }
+                    Command::Remove(name) => {
+                        list.remove(&name);
+                    }
+                }
+            }
+            list.purge(now);
+            let text = list.to_text();
+            if text != last_saved && list.save(&config.folder).is_ok() {
+                last_saved = text;
+            }
         }
 
         // This server's own changes go straight into the ledger.
@@ -219,31 +270,64 @@ fn run_master(
     }
 }
 
-/// One member's connection to the master.
+/// One member's connection to the master. The member speaks first, either to join with a
+/// one-time code (`JOIN`) or to start a session with its key (`HELLO`).
 fn serve_member(
     stream: TcpStream,
     ledger: &Arc<Mutex<Ledger>>,
+    allowed: &Arc<Mutex<Allowed>>,
+    fails: &Arc<FailLog>,
+    folder: &Path,
     stop: &AtomicBool,
     me: &str,
 ) -> std::io::Result<()> {
     let mut conn = LineConn::new(stream)?;
 
-    // The member speaks first.
     let started = Instant::now();
-    let (member, mut sent_seq) = loop {
+    let first = loop {
         if stop.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(10) {
             return Ok(());
         }
         if let Some(line) = conn.recv()? {
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() == 3 && fields[0] == "HELLO" && !fields[1].is_empty() {
-                break (fields[1].to_string(), fields[2].parse::<u64>().unwrap_or(0));
-            }
-            return Ok(());
+            break line;
         }
     };
-    if member == me {
+    let fields: Vec<&str> = first.split('\t').collect();
+
+    if fields.len() == 3 && fields[0] == "JOIN" {
+        let (name, code) = (fields[1], fields[2]);
+        if fails.blocked() {
+            return conn.send("DENIED\tToo many wrong codes. Wait a minute");
+        }
+        let key = {
+            let mut list = allowed.lock().map_err(lock_error)?;
+            let key = if name == me {
+                None
+            } else {
+                list.redeem(code, name, now_seconds())
+            };
+            if key.is_some() {
+                let _ = list.save(folder);
+            }
+            key
+        };
+        return match key {
+            Some(key) => conn.send(&format!("JOINED\t{key}")),
+            None => {
+                fails.add();
+                conn.send("DENIED\tThe code was not accepted")
+            }
+        };
+    }
+
+    if !(fields.len() == 4 && fields[0] == "HELLO") {
         return Ok(());
+    }
+    let (member, key) = (fields[1].to_string(), fields[3].to_string());
+    let mut sent_seq = fields[2].parse::<u64>().unwrap_or(0);
+    if member == me || !allowed.lock().map_err(lock_error)?.verify(&member, &key) {
+        fails.add();
+        return conn.send("DENIED\tThis server is not on the list");
     }
 
     {
@@ -255,7 +339,18 @@ fn serve_member(
         ))?;
     }
 
+    let mut last_check = Instant::now() - Duration::from_secs(5);
     while !stop.load(Ordering::Relaxed) {
+        // Once a second: still on the list? Note that it is online.
+        if last_check.elapsed() >= Duration::from_secs(1) {
+            let mut list = allowed.lock().map_err(lock_error)?;
+            if !list.verify(&member, &key) {
+                drop(list);
+                return conn.send("DENIED\tThis server was removed from the list");
+            }
+            list.touch(&member, now_seconds());
+            last_check = Instant::now();
+        }
         if let Some(line) = conn.recv()? {
             if let Some(rest) = line.strip_prefix("PUSH\t") {
                 if let Some(change) = Change::parse(rest) {
@@ -306,23 +401,41 @@ fn run_member(
             stop.store(true, Ordering::Relaxed);
             return Ok(());
         }
-        status.write("connecting", master);
-        match connect(master) {
-            Ok(stream) => {
-                let outcome = member_session(
-                    config,
-                    stream,
-                    stop,
-                    status,
-                    &mut received,
-                    &mut confirmed,
-                    &mut last_inbox,
-                );
-                if let Err(err) = outcome {
-                    status.write("disconnected", &err.to_string());
+        match read_key(&config.folder) {
+            None if config.join_code.trim().is_empty() => {
+                status.write("needs code", "Enter the join code from the master");
+            }
+            None => {
+                status.write("joining", master);
+                match join(master, &config.server_id, config.join_code.trim()) {
+                    Ok(key) => match fs::write(key_path(&config.folder), format!("{key}\n")) {
+                        Ok(()) => status.write("joined", "Joined. Connecting"),
+                        Err(err) => status.write("error", &format!("Could not save the key: {err}")),
+                    },
+                    Err(err) => status.write("denied", &err.to_string()),
                 }
             }
-            Err(err) => status.write("disconnected", &format!("{master}: {err}")),
+            Some(key) => {
+                status.write("connecting", master);
+                match connect(master) {
+                    Ok(stream) => {
+                        let outcome = member_session(
+                            config,
+                            &key,
+                            stream,
+                            stop,
+                            status,
+                            &mut received,
+                            &mut confirmed,
+                            &mut last_inbox,
+                        );
+                        if let Err(err) = outcome {
+                            status.write("disconnected", &err.to_string());
+                        }
+                    }
+                    Err(err) => status.write("disconnected", &format!("{master}: {err}")),
+                }
+            }
         }
         // Wait before trying again, but notice a stop request quickly.
         for _ in 0..15 {
@@ -331,6 +444,44 @@ fn run_member(
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn key_path(folder: &Path) -> PathBuf {
+    share_dir(folder).join("member.key")
+}
+
+fn read_key(folder: &Path) -> Option<String> {
+    let text = fs::read_to_string(key_path(folder)).ok()?;
+    let key = text.trim().to_string();
+    (!key.is_empty()).then_some(key)
+}
+
+/// Joins the group with a one-time code and returns the key the master gives this server.
+fn join(master: &str, server_id: &str, code: &str) -> std::io::Result<String> {
+    let mut conn = LineConn::new(connect(master)?)?;
+    conn.send(&format!("JOIN\t{server_id}\t{code}"))?;
+    let started = Instant::now();
+    loop {
+        if started.elapsed() > Duration::from_secs(10) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "The master did not answer",
+            ));
+        }
+        if let Some(line) = conn.recv()? {
+            return match line.split_once('\t') {
+                Some(("JOINED", key)) if !key.is_empty() => Ok(key.to_string()),
+                Some(("DENIED", why)) => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    why.to_string(),
+                )),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Unexpected answer from the master",
+                )),
+            };
         }
     }
 }
@@ -346,8 +497,10 @@ fn connect(master: &str) -> std::io::Result<TcpStream> {
     Err(last)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn member_session(
     config: &Config,
+    key: &str,
     stream: TcpStream,
     stop: &Arc<AtomicBool>,
     status: &Status,
@@ -357,7 +510,7 @@ fn member_session(
 ) -> std::io::Result<()> {
     let mut conn = LineConn::new(stream)?;
     let last_seq = received.iter().map(|(s, _)| *s).max().unwrap_or(0);
-    conn.send(&format!("HELLO\t{}\t{last_seq}", config.server_id))?;
+    conn.send(&format!("HELLO\t{}\t{last_seq}\t{key}", config.server_id))?;
 
     let started = Instant::now();
     let mut pushed = loop {
@@ -371,6 +524,14 @@ fn member_session(
             let fields: Vec<&str> = line.split('\t').collect();
             if fields.len() == 3 && fields[0] == "OK" {
                 break fields[2].parse::<u64>().unwrap_or(0);
+            }
+            if fields[0] == "DENIED" {
+                // The key no longer works, so a new join code is needed.
+                let _ = fs::remove_file(key_path(&config.folder));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    fields.get(1).copied().unwrap_or("Not allowed").to_string(),
+                ));
             }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -397,6 +558,13 @@ fn member_session(
                             received.push((seq, change));
                         }
                     }
+                }
+                ["DENIED", why] => {
+                    let _ = fs::remove_file(key_path(&config.folder));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        why.to_string(),
+                    ));
                 }
                 ["ACK", id] => {
                     if let Some(number) = id
@@ -436,6 +604,7 @@ fn member_session(
 mod tests {
     use super::*;
     use crate::files::OUTBOX;
+    use crate::allowed::Allowed;
     use std::path::Path;
     use std::sync::mpsc;
 
@@ -492,6 +661,7 @@ mod tests {
             folder: dir.clone(),
             server_id: "S".into(),
             role: Role::Master { listen: "127.0.0.1:0".into() },
+            join_code: String::new(),
         };
         let result = run(config, Arc::new(AtomicBool::new(false)), None);
         assert!(result.is_err());
@@ -521,18 +691,26 @@ mod tests {
             folder: master_dir.clone(),
             server_id: "M".into(),
             role: Role::Master { listen: "127.0.0.1:0".into() },
+            join_code: String::new(),
         };
         let master_stop = Arc::clone(&stop);
         let master = thread::spawn(move || run(master_config, master_stop, Some(tx)));
         let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
+        // The master creates a one-time code for N, the way Arsenal asks for it.
+        commands::send(&master_dir, &Command::Add("N".into())).unwrap();
+        assert!(wait_for(|| !Allowed::load(&master_dir).codes.is_empty()));
+        let code = Allowed::load(&master_dir).codes[0].code.clone();
+
         let member_config = Config {
             folder: member_dir.clone(),
             server_id: "N".into(),
             role: Role::Member { master: addr.to_string() },
+            join_code: code.clone(),
         };
-        let member_stop = Arc::clone(&stop);
-        let member = thread::spawn(move || run(member_config, member_stop, None));
+        let member_stop = Arc::new(AtomicBool::new(false));
+        let member_stop_run = Arc::clone(&member_stop);
+        let member = thread::spawn(move || run(member_config, member_stop_run, None));
 
         assert!(
             wait_for(|| inbox(&member_dir).contains("player-a")),
@@ -566,7 +744,22 @@ mod tests {
             text.contains("UNBAN") && !text.contains("\tBAN\tplayer-b")
         }));
 
+        // The code worked once: the server is on the list, online, and the code is gone.
+        let list = Allowed::load(&master_dir);
+        assert_eq!(list.servers.len(), 1);
+        assert!(list.codes.is_empty());
+        assert!(member_dir.join("Share").join("member.key").is_file());
+
+        // Removing the server on the master cuts it off and deletes its key.
+        commands::send(&master_dir, &Command::Remove("N".into())).unwrap();
+        assert!(wait_for(|| !member_dir.join("Share").join("member.key").exists()));
+        assert!(wait_for(|| {
+            StatusInfo::read(&member_dir).is_some_and(|i| i.state == "denied" || i.state == "disconnected" || i.state == "needs code" || i.state == "joining")
+        }));
+        assert!(Allowed::load(&master_dir).servers.is_empty());
+
         stop.store(true, Ordering::Relaxed);
+        member_stop.store(true, Ordering::Relaxed);
         assert!(master.join().unwrap().is_ok());
         assert!(member.join().unwrap().is_ok());
         fs::remove_dir_all(master_dir).unwrap();

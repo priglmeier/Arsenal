@@ -8,6 +8,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use arsenal_share::allowed::{self, Allowed};
+use arsenal_share::commands::{self, Command};
 use arsenal_share::status::{self, StatusInfo};
 
 use crate::settings::{ShareRole, ShareSettings};
@@ -28,6 +30,8 @@ const POLL_EVERY: Duration = Duration::from_millis(1000);
 pub struct ShareControl {
     /// The latest status from the service, when it is running.
     pub info: Option<StatusInfo>,
+    /// The master's list of allowed servers and waiting join codes, as last read.
+    pub servers: Allowed,
     last_poll: Option<Instant>,
 }
 
@@ -56,6 +60,36 @@ impl ShareControl {
         self.info = folder
             .and_then(StatusInfo::read)
             .filter(|info| info.is_fresh() && info.state != "stopped" && info.state != "error");
+        // The file is replaced while it is read now and then; keep the last good copy then.
+        if let Some(dir) = folder {
+            let path = arsenal_share::files::share_dir(dir).join(allowed::SERVERS_FILE);
+            if let Ok(text) = std::fs::read_to_string(path) {
+                self.servers = Allowed::parse(&text);
+            }
+        }
+    }
+
+    /// Asks the master service to create a one-time join code for a new server.
+    pub fn add_server(&mut self, folder: &Path, name: &str) -> Result<()> {
+        let name = name.trim();
+        if !allowed::valid_name(name) {
+            bail!("A server name may use letters, digits, dashes, and underscores");
+        }
+        if self.servers.servers.iter().any(|s| s.name == name) {
+            bail!("{name} is already on the list");
+        }
+        commands::send(folder, &Command::Add(name.to_string()))
+            .context("Could not send the request to the service")?;
+        self.last_poll = None;
+        Ok(())
+    }
+
+    /// Takes a server off the list, or cancels its waiting join code.
+    pub fn remove_server(&mut self, folder: &Path, name: &str) -> Result<()> {
+        commands::send(folder, &Command::Remove(name.to_string()))
+            .context("Could not send the request to the service")?;
+        self.last_poll = None;
+        Ok(())
     }
 
     pub fn is_running(&self) -> bool {
@@ -133,6 +167,10 @@ pub fn service_args(settings: &ShareSettings, folder: &Path) -> Result<Vec<Strin
                 bail!("Enter the master's address first");
             }
             args.extend(["--role".into(), "member".into(), "--master".into(), master.into()]);
+            let code = settings.code.trim();
+            if !code.is_empty() {
+                args.extend(["--code".into(), code.into()]);
+            }
         }
     }
     Ok(args)
@@ -166,6 +204,7 @@ mod tests {
             role,
             listen: "0.0.0.0:7420".into(),
             master: "192.168.1.10:7420".into(),
+            code: "K7QM-4XNP".into(),
         }
     }
 
@@ -209,6 +248,8 @@ mod tests {
         assert!(!master.contains(&"--master".to_string()));
         let member = service_args(&settings(ShareRole::Member), folder).unwrap();
         assert!(member.windows(2).any(|w| w == ["--master", "192.168.1.10:7420"]));
+        assert!(member.windows(2).any(|w| w == ["--code", "K7QM-4XNP"]));
+        assert!(!master.contains(&"--code".to_string()));
         assert!(!member.contains(&"--listen".to_string()));
     }
 

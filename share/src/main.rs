@@ -12,7 +12,7 @@ Arsenal Share - moves Pesticide changes between Arma Reforger servers.
 
 Usage:
   arsenal-share -f <folder> -i <server-id> -r master -l <address:port>
-  arsenal-share -f <folder> -i <server-id> -r member -m <address:port>
+  arsenal-share -f <folder> -i <server-id> -r member -m <address:port> [-c <code>]
 
 Options:
   -f, --folder <path>      The server's Pesticide folder (it must already exist)
@@ -20,6 +20,7 @@ Options:
   -r, --role <role>        master or member
   -l, --listen <addr>      Master only: where to listen, such as 0.0.0.0:7420
   -m, --master <addr>      Member only: the master's address, such as 192.168.1.10:7420
+  -c, --code <code>        Member only: the one-time join code from the master (first start only)
   -h, --help               Show this help
   -V, --version            Show the version
 
@@ -52,6 +53,7 @@ fn parse(args: Vec<String>) -> Result<Option<Config>, String> {
     let mut role = None;
     let mut listen = None;
     let mut master = None;
+    let mut code = None;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -70,6 +72,7 @@ fn parse(args: Vec<String>) -> Result<Option<Config>, String> {
             "-r" | "--role" => role = Some(value("--role")?),
             "-l" | "--listen" => listen = Some(value("--listen")?),
             "-m" | "--master" => master = Some(value("--master")?),
+            "-c" | "--code" => code = Some(value("--code")?),
             other => return Err(format!("Unknown option: {other}")),
         }
     }
@@ -93,5 +96,6 @@ fn parse(args: Vec<String>) -> Result<Option<Config>, String> {
         folder,
         server_id,
         role,
+        join_code: code.unwrap_or_default(),
     }))
 }
