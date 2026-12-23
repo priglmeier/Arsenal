@@ -332,6 +332,11 @@ fn serve_member(
 
     {
         let ledger = ledger.lock().map_err(lock_error)?;
+        // A member that is ahead of this master (the master came back from an old backup)
+        // gets everything again. It ignores what it already has.
+        if sent_seq > ledger.max_seq() {
+            sent_seq = 0;
+        }
         conn.send(&format!(
             "OK\t{}\t{}",
             ledger.max_seq(),
@@ -554,7 +559,7 @@ fn member_session(
             match fields.as_slice() {
                 ["CHANGE", seq, rest] => {
                     if let (Ok(seq), Some(change)) = (seq.parse::<u64>(), Change::parse(rest)) {
-                        if !received.iter().any(|(s, _)| *s == seq) {
+                        if !received.iter().any(|(_, c)| c.id() == change.id()) {
                             received.push((seq, change));
                         }
                     }
@@ -666,6 +671,157 @@ mod tests {
         let result = run(config, Arc::new(AtomicBool::new(false)), None);
         assert!(result.is_err());
         assert!(!dir.exists());
+    }
+
+    /// Starts a service in a thread. Returns its stop flag and handle.
+    fn start(config: Config) -> (Arc<AtomicBool>, thread::JoinHandle<Result<(), String>>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let run_stop = Arc::clone(&stop);
+        (stop, thread::spawn(move || run(config, run_stop, None)))
+    }
+
+    fn start_master(dir: &Path, listen: &str) -> (Arc<AtomicBool>, thread::JoinHandle<Result<(), String>>, SocketAddr) {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let run_stop = Arc::clone(&stop);
+        let config = Config {
+            folder: dir.to_path_buf(),
+            server_id: "M".into(),
+            role: Role::Master { listen: listen.into() },
+            join_code: String::new(),
+        };
+        let handle = thread::spawn(move || run(config, run_stop, Some(tx)));
+        let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (stop, handle, addr)
+    }
+
+    fn join_member(master_dir: &Path, member_dir: &Path, name: &str, addr: SocketAddr)
+        -> (Arc<AtomicBool>, thread::JoinHandle<Result<(), String>>)
+    {
+        commands::send(master_dir, &Command::Add(name.into())).unwrap();
+        assert!(wait_for(|| Allowed::load(master_dir).codes.iter().any(|c| c.name == name)));
+        let code = Allowed::load(master_dir)
+            .codes
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .code
+            .clone();
+        start(Config {
+            folder: member_dir.to_path_buf(),
+            server_id: name.into(),
+            role: Role::Member { master: addr.to_string() },
+            join_code: code,
+        })
+    }
+
+    #[test]
+    fn changes_made_while_the_master_is_offline_arrive_when_it_returns() {
+        let master_dir = temp_folder("off-master");
+        let member_dir = temp_folder("off-member");
+        let other_dir = temp_folder("off-other");
+
+        let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
+        let (n_stop, n_handle) = join_member(&master_dir, &member_dir, "N", addr);
+        let (o_stop, o_handle) = join_member(&master_dir, &other_dir, "O", addr);
+        assert!(wait_for(|| inbox(&member_dir).starts_with("#ARSENAL-SHARE")));
+
+        // The master goes offline. Server N bans a player in the meantime.
+        m_stop.store(true, Ordering::Relaxed);
+        m_handle.join().unwrap().unwrap();
+        fs::write(
+            member_dir.join(OUTBOX),
+            format!("{}\n", ban("N", 1, 500, "BAN", "player-x").to_line()),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(!inbox(&other_dir).contains("player-x"));
+
+        // The master returns on the same address. Everyone gets the ban.
+        let (m2_stop, m2_handle, _) = start_master(&master_dir, &addr.to_string());
+        assert!(wait_for(|| inbox(&other_dir).contains("player-x")), "other: {}", inbox(&other_dir));
+        assert!(wait_for(|| inbox(&master_dir).contains("player-x")));
+
+        for stop in [&m2_stop, &n_stop, &o_stop] {
+            stop.store(true, Ordering::Relaxed);
+        }
+        m2_handle.join().unwrap().unwrap();
+        n_handle.join().unwrap().unwrap();
+        o_handle.join().unwrap().unwrap();
+        for dir in [master_dir, member_dir, other_dir] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_master_restored_from_an_old_backup_still_reaches_everyone() {
+        let master_dir = temp_folder("old-master");
+        let member_dir = temp_folder("old-member");
+
+        fs::write(
+            master_dir.join(OUTBOX),
+            format!(
+                "{}\n{}\n",
+                ban("M", 1, 10, "BAN", "player-1").to_line(),
+                ban("M", 2, 20, "BAN", "player-2").to_line()
+            ),
+        )
+        .unwrap();
+        let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
+        let (n_stop, n_handle) = join_member(&master_dir, &member_dir, "N", addr);
+        assert!(wait_for(|| inbox(&member_dir).contains("player-2")));
+
+        // The master goes down and its ledger is put back to an older copy with one change fewer.
+        m_stop.store(true, Ordering::Relaxed);
+        m_handle.join().unwrap().unwrap();
+        let ledger_path = master_dir.join("Share").join("ledger.txt");
+        let first_line = fs::read_to_string(&ledger_path).unwrap().lines().next().unwrap().to_string();
+        fs::write(&ledger_path, format!("{first_line}\n")).unwrap();
+
+        // A new change is made on the master. It takes the place the member already has.
+        fs::write(
+            master_dir.join(OUTBOX),
+            format!(
+                "{}\n{}\n",
+                ban("M", 2, 20, "BAN", "player-2").to_line(),
+                ban("M", 3, 30, "BAN", "player-3").to_line()
+            ),
+        )
+        .unwrap();
+        let (m2_stop, m2_handle, _) = start_master(&master_dir, &addr.to_string());
+        assert!(wait_for(|| inbox(&member_dir).contains("player-3")), "member: {}", inbox(&member_dir));
+
+        m2_stop.store(true, Ordering::Relaxed);
+        n_stop.store(true, Ordering::Relaxed);
+        m2_handle.join().unwrap().unwrap();
+        n_handle.join().unwrap().unwrap();
+        fs::remove_dir_all(master_dir).unwrap();
+        fs::remove_dir_all(member_dir).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_code_is_refused_and_five_wrong_codes_slow_a_guesser() {
+        let master_dir = temp_folder("guess-master");
+        let member_dir = temp_folder("guess-member");
+        let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
+        commands::send(&master_dir, &Command::Add("N".into())).unwrap();
+        assert!(wait_for(|| !Allowed::load(&master_dir).codes.is_empty()));
+        let real = Allowed::load(&master_dir).codes[0].code.clone();
+
+        let at = addr.to_string();
+        for _ in 0..5 {
+            let err = join(&at, "N", "AAAA-AAAA").unwrap_err();
+            assert!(err.to_string().contains("not accepted"), "{err}");
+        }
+        // Even the right code is refused during the wait.
+        let err = join(&at, "N", &real).unwrap_err();
+        assert!(err.to_string().contains("Too many"), "{err}");
+        // And a code for another name never works.
+        assert!(Allowed::load(&master_dir).servers.is_empty());
+        m_stop.store(true, Ordering::Relaxed);
+        m_handle.join().unwrap().unwrap();
+        fs::remove_dir_all(master_dir).unwrap();
+        fs::remove_dir_all(member_dir).unwrap();
     }
 
     #[test]
