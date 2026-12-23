@@ -19,6 +19,49 @@ pub enum ThemeChoice {
     System,
 }
 
+/// The color of what is selected: list rows, buttons that are on, and pull-down choices.
+/// The colors are the ones of the Graphica apps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Highlight {
+    #[default]
+    Blue,
+    Yellow,
+    Orange,
+    Red,
+    /// The color in `AppSettings::highlight_custom`.
+    Custom,
+}
+
+impl Highlight {
+    pub const ALL: [Highlight; 5] = [
+        Highlight::Blue,
+        Highlight::Yellow,
+        Highlight::Orange,
+        Highlight::Red,
+        Highlight::Custom,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Highlight::Blue => "Blue",
+            Highlight::Yellow => "Yellow",
+            Highlight::Orange => "Orange",
+            Highlight::Red => "Red",
+            Highlight::Custom => "Custom",
+        }
+    }
+
+    pub fn rgb(self, custom: [u8; 3]) -> [u8; 3] {
+        match self {
+            Highlight::Blue => [0, 92, 128],
+            Highlight::Yellow => [232, 182, 71],
+            Highlight::Orange => [242, 130, 24],
+            Highlight::Red => [220, 40, 40],
+            Highlight::Custom => custom,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ShareRole {
     #[default]
@@ -56,10 +99,12 @@ impl Default for ShareSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeChoice,
+    pub highlight: Highlight,
+    pub highlight_custom: [u8; 3],
     /// The server install folder, or the server executable itself.
     pub server_path: Option<PathBuf>,
     /// The config file that was open when the launcher last ran.
@@ -74,12 +119,33 @@ pub struct AppSettings {
     pub dock: Option<Value>,
 }
 
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::default(),
+            highlight: Highlight::default(),
+            highlight_custom: Highlight::Blue.rgb([0; 3]),
+            server_path: None,
+            last_config: None,
+            available_mods: Vec::new(),
+            scenarios: Vec::new(),
+            launch: LaunchOptions::default(),
+            share: ShareSettings::default(),
+            dock: None,
+        }
+    }
+}
+
 pub fn settings_path() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "Arsenal")
         .map(|dirs| dirs.config_dir().join("settings.json"))
 }
 
 impl AppSettings {
+    pub fn highlight_rgb(&self) -> [u8; 3] {
+        self.highlight.rgb(self.highlight_custom)
+    }
+
     /// Loads the saved settings, or defaults when there are none or they cannot be read.
     pub fn load() -> Self {
         settings_path()
@@ -106,6 +172,7 @@ mod tests {
     fn missing_fields_fall_back_to_defaults() {
         let s: AppSettings = serde_json::from_str(r#"{ "theme": "System" }"#).unwrap();
         assert_eq!(s.theme, ThemeChoice::System);
+        assert_eq!(s.highlight_rgb(), [0, 92, 128]);
         assert!(s.available_mods.is_empty());
         assert_eq!(s.launch.auto_restart_time, "04:00");
     }
@@ -119,10 +186,13 @@ mod tests {
     fn settings_round_trip() {
         let mut s = AppSettings::default();
         s.theme = ThemeChoice::System;
+        s.highlight = Highlight::Custom;
+        s.highlight_custom = [1, 2, 3];
         s.scenarios.push("{ECC61978EDCC2B5A}Missions/23_Campaign.conf".into());
         let text = serde_json::to_string(&s).unwrap();
         let back: AppSettings = serde_json::from_str(&text).unwrap();
         assert_eq!(back.theme, ThemeChoice::System);
         assert_eq!(back.scenarios, s.scenarios);
+        assert_eq!(back.highlight_rgb(), [1, 2, 3]);
     }
 }

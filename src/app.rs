@@ -14,7 +14,8 @@ use crate::theme;
 pub struct ArsenalApp {
     state: AppState,
     dock: DockState<Tab>,
-    applied_dark: Option<bool>,
+    /// The theme and highlight color in use.
+    applied_theme: Option<(bool, [u8; 3])>,
     last_title: String,
 }
 
@@ -54,7 +55,7 @@ impl ArsenalApp {
         Self {
             state,
             dock,
-            applied_dark: None,
+            applied_theme: None,
             last_title: String::new(),
         }
     }
@@ -82,9 +83,10 @@ impl ArsenalApp {
                 Some(eframe::Theme::Light)
             ),
         };
-        if self.applied_dark != Some(dark) {
-            theme::apply(ctx, dark);
-            self.applied_dark = Some(dark);
+        let highlight = self.state.settings.highlight_rgb();
+        if self.applied_theme != Some((dark, highlight)) {
+            theme::apply(ctx, dark, highlight);
+            self.applied_theme = Some((dark, highlight));
         }
     }
 
@@ -161,16 +163,9 @@ impl ArsenalApp {
                 });
 
                 ui.menu_button("View", |ui| {
-                    ui.label("Theme");
-                    let mut changed = false;
-                    changed |= ui
-                        .radio_value(&mut self.state.settings.theme, ThemeChoice::Dark, "Dark")
-                        .changed();
-                    changed |= ui
-                        .radio_value(&mut self.state.settings.theme, ThemeChoice::System, "System")
-                        .changed();
-                    if changed {
-                        self.state.persist_settings();
+                    if ui.button("Settings...").clicked() {
+                        self.state.ui.show_settings = true;
+                        ui.close_menu();
                     }
                     ui.separator();
                     ui.label("Panels");

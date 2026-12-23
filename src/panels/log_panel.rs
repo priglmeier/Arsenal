@@ -26,6 +26,7 @@ fn is_problem(line: &LogLine) -> bool {
 pub fn ui(state: &mut AppState, ui: &mut Ui) {
     // Which log is shown.
     ui.horizontal(|ui| {
+        crate::theme::use_highlight(ui);
         for view in LogView::ALL {
             ui.selectable_value(&mut state.ui.log_view, view, view.label());
         }

@@ -201,6 +201,7 @@ fn available(state: &mut AppState, ui: &mut Ui, height: f32) {
         .max_height(height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            crate::theme::use_highlight(ui);
             for (i, m) in state.settings.available_mods.iter().enumerate() {
                 if !search.is_empty()
                     && !m.name.to_lowercase().contains(&search)
@@ -209,11 +210,13 @@ fn available(state: &mut AppState, ui: &mut Ui, height: f32) {
                     continue;
                 }
                 let mut text = RichText::new(mod_label(m));
-                if enabled_ids.contains(&m.mod_id.to_ascii_uppercase()) {
+                // Gray on the highlight color cannot be read, so a selected row keeps its full color.
+                let is_selected = state.ui.sel_available == Some(i);
+                if !is_selected && enabled_ids.contains(&m.mod_id.to_ascii_uppercase()) {
                     text = text.weak();
                 }
                 let response = ui
-                    .selectable_label(state.ui.sel_available == Some(i), text)
+                    .selectable_label(is_selected, text)
                     .on_hover_text(m.mod_id.as_str());
                 if scroll_to == Some(i) {
                     response.scroll_to_me(None);
@@ -388,6 +391,7 @@ fn enabled(state: &mut AppState, ui: &mut Ui, height: f32) {
         .max_height(height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            crate::theme::use_highlight(ui);
             for (i, m) in state.config.game.mods.iter().enumerate() {
                 let response = ui
                     .selectable_label(state.ui.sel_enabled.contains(&i), mod_label(m))

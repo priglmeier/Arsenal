@@ -189,6 +189,7 @@ pub fn rcon(state: &mut AppState, ui: &mut Ui) {
         ComboBox::from_id_source("rcon_permission")
             .selected_text(permission)
             .show_ui(ui, |ui| {
+                crate::theme::use_highlight(ui);
                 ui.selectable_value(&mut rcon.permission, "monitor".to_string(), "monitor");
                 ui.selectable_value(&mut rcon.permission, "admin".to_string(), "admin");
             });

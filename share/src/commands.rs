@@ -1,10 +1,13 @@
-//! Requests from Arsenal to a running master service.
+//! Requests from Arsenal to a running service.
 //!
 //! Arsenal drops a small file into `Share/commands`. The service reads each one, carries it
 //! out, and deletes it, so only the service ever writes the list of allowed servers.
 //!
 //! - `ADD  name`: creates a one-time join code for a new server
 //! - `REMOVE  name`: takes a server off the list
+//! - `BACKUP  name  address`: chooses the Backup Master and the address it is reached at
+//! - `NOBACKUP`: the group has no Backup Master any more
+//! - `PROMOTE`: on the Backup Master, turns it into the master
 
 use std::fs;
 use std::io;
@@ -19,6 +22,9 @@ const COMMANDS_DIR: &str = "commands";
 pub enum Command {
     Add(String),
     Remove(String),
+    Backup(String, String),
+    NoBackup,
+    Promote,
 }
 
 fn commands_dir(folder: &Path) -> PathBuf {
@@ -35,6 +41,9 @@ pub fn send(folder: &Path, command: &Command) -> io::Result<()> {
     let line = match command {
         Command::Add(name) => format!("ADD\t{name}\n"),
         Command::Remove(name) => format!("REMOVE\t{name}\n"),
+        Command::Backup(name, address) => format!("BACKUP\t{name}\t{address}\n"),
+        Command::NoBackup => "NOBACKUP\n".to_string(),
+        Command::Promote => "PROMOTE\n".to_string(),
     };
     let temp = dir.join(format!("{nanos}.tmp"));
     fs::write(&temp, line)?;
@@ -56,9 +65,15 @@ pub fn take(folder: &Path) -> Vec<Command> {
     for path in files {
         if let Ok(text) = fs::read_to_string(&path) {
             let line = text.lines().next().unwrap_or("");
-            match line.split_once('\t') {
-                Some(("ADD", name)) => out.push(Command::Add(name.to_string())),
-                Some(("REMOVE", name)) => out.push(Command::Remove(name.to_string())),
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                ["ADD", name] => out.push(Command::Add(name.to_string())),
+                ["REMOVE", name] => out.push(Command::Remove(name.to_string())),
+                ["BACKUP", name, address] => {
+                    out.push(Command::Backup(name.to_string(), address.to_string()))
+                }
+                ["NOBACKUP"] => out.push(Command::NoBackup),
+                ["PROMOTE"] => out.push(Command::Promote),
                 _ => {}
             }
         }
@@ -76,12 +91,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("arsenal-share-cmd-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        send(&dir, &Command::Add("S2".into())).unwrap();
-        send(&dir, &Command::Remove("S3".into())).unwrap();
-        assert_eq!(
-            take(&dir),
-            vec![Command::Add("S2".into()), Command::Remove("S3".into())]
-        );
+        let all = vec![
+            Command::Add("S2".into()),
+            Command::Remove("S3".into()),
+            Command::Backup("S4".into(), "10.0.0.4:7420".into()),
+            Command::NoBackup,
+            Command::Promote,
+        ];
+        for command in &all {
+            send(&dir, command).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(take(&dir), all);
         assert!(take(&dir).is_empty());
         fs::remove_dir_all(dir).unwrap();
     }

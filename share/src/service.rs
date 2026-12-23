@@ -1,26 +1,38 @@
-//! The master and the member.
+//! The service: one program for the master, the Backup Master, and the members.
 //!
-//! Both work from the same two files in the server's Pesticide folder. The master also keeps
-//! the ledger: every change it has accepted, in the order it received them. A member keeps its own
-//! changes, because Pesticide deletes them from the outbox once they are confirmed.
+//! Every server keeps a ledger with all changes it knows, its own included. Two servers that
+//! connect first tell each other how far they are, then each sends what the other one lacks. So
+//! nothing is lost while a server is offline, whichever server that is, and a master that comes
+//! back from an old backup gets everything again.
+//!
+//! Members connect to the master. When it cannot be reached for about a minute, they connect to
+//! the Backup Master, and go back as soon as the master answers. The Backup Master passes changes
+//! on, but only the master changes the list of allowed servers.
+//!
+//! The Backup Master becomes the master only by a request from Arsenal (`PROMOTE`). See `group.rs`
+//! for how the others learn about it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::allowed::Allowed;
+use crate::allowed::{normalize_code, valid_name, Allowed};
 use crate::change::Change;
 use crate::commands::{self, Command};
-use crate::files::{append_line, inbox_text, read_outbox, share_dir, write_inbox, INBOX};
-use crate::net::LineConn;
+use crate::files::{append_line, inbox_text, read_outbox, share_dir, write_inbox};
+use crate::group::{port_of, Group, Peer, Saved};
+use crate::identity::Identity;
+use crate::net::{Incoming, Pending, SecureConn, BAD_CODE};
 use crate::status::{now_seconds, Status, StatusInfo};
 
+/// The role from the settings. It decides only until there is a group record.
 #[derive(Clone, Debug)]
 pub enum Role {
     /// Collects every change. `listen` is an address such as `0.0.0.0:7420`.
@@ -29,29 +41,43 @@ pub enum Role {
     Member { master: String },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// How long the master is out of reach before a member uses the Backup Master.
+    pub failover: Duration,
+    /// How often a member on the Backup Master tries the master again.
+    pub failback: Duration,
+    /// A connection without a sign of life for this long is closed.
+    pub silence: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            failover: Duration::from_secs(60),
+            failback: Duration::from_secs(15),
+            silence: Duration::from_secs(20),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub folder: PathBuf,
     pub server_id: String,
     pub role: Role,
-    /// Member only: the one-time code from the master. Used once, when there is no key yet.
+    /// Member only: the one-time code from the master. Each code is used once.
     pub join_code: String,
+    pub timing: Timing,
 }
 
-impl Role {
-    fn name(&self) -> &'static str {
-        match self {
-            Role::Master { .. } => "master",
-            Role::Member { .. } => "member",
-        }
-    }
-}
-
-/// Every change the master has accepted, each with its position (`seq`).
+/// Every change this server knows, in the order it received them.
 #[derive(Default)]
 struct Ledger {
-    entries: Vec<(u64, Change)>,
+    entries: Vec<Change>,
     ids: HashSet<String>,
+    /// Each server's highest number.
+    highest: BTreeMap<String, u64>,
     file: Option<PathBuf>,
 }
 
@@ -59,65 +85,298 @@ impl Ledger {
     fn open(path: PathBuf) -> Ledger {
         let mut ledger = Ledger::default();
         if let Ok(text) = fs::read_to_string(&path) {
-            for line in text.lines() {
-                if let Some((_, rest)) = line.split_once('\t') {
-                    if let Some(change) = Change::parse(rest) {
-                        let _ = ledger.insert(change, false);
-                    }
-                }
+            for change in text.lines().filter_map(|l| Change::parse(l.split_once('\t')?.1)) {
+                ledger.remember(change);
             }
         }
         ledger.file = Some(path);
         ledger
     }
 
-    /// Adds a change, unless it is already here. With `save` it is on the disk first.
-    fn insert(&mut self, change: Change, save: bool) -> std::io::Result<Option<u64>> {
+    fn remember(&mut self, change: Change) {
+        if self.ids.insert(change.id()) {
+            let highest = self.highest.entry(change.server.clone()).or_default();
+            *highest = (*highest).max(change.number);
+            self.entries.push(change);
+        }
+    }
+
+    /// Adds a change, unless it is already here. It is saved first. `sync` is for this server's
+    /// own changes, because Pesticide deletes them after that.
+    fn add(&mut self, change: Change, sync: bool) -> io::Result<bool> {
         if self.ids.contains(&change.id()) {
-            return Ok(None);
+            return Ok(false);
         }
-        let seq = self.entries.len() as u64 + 1;
-        if save {
-            if let Some(path) = &self.file {
-                append_line(path, &format!("{seq}\t{}", change.to_line()))?;
-            }
+        if let Some(path) = &self.file {
+            let line = format!("{}\t{}", self.entries.len() + 1, change.to_line());
+            append_line(path, &line, sync)?;
         }
-        self.ids.insert(change.id());
-        self.entries.push((seq, change));
-        Ok(Some(seq))
-    }
-
-    fn add(&mut self, change: Change) -> std::io::Result<Option<u64>> {
-        self.insert(change, true)
-    }
-
-    fn max_seq(&self) -> u64 {
-        self.entries.len() as u64
-    }
-
-    fn since(&self, seq: u64) -> Vec<(u64, Change)> {
-        self.entries.iter().filter(|(s, _)| *s > seq).cloned().collect()
+        self.remember(change);
+        Ok(true)
     }
 
     fn highest_number_from(&self, server: &str) -> u64 {
-        self.entries
-            .iter()
-            .filter(|(_, c)| c.server == server)
-            .map(|(_, c)| c.number)
-            .max()
-            .unwrap_or(0)
+        self.highest.get(server).copied().unwrap_or(0)
     }
 
     fn changes_not_from(&self, server: &str) -> Vec<Change> {
-        self.entries
-            .iter()
-            .filter(|(_, c)| c.server != server)
-            .map(|(_, c)| c.clone())
-            .collect()
+        self.entries.iter().filter(|c| c.server != server).cloned().collect()
     }
 }
 
-/// Runs until `stop` is set or a stop file appears. `bound` receives the address the master
+/// Remembers recent wrong join codes, so a guesser is slowed down.
+#[derive(Default)]
+struct FailLog(Mutex<Vec<Instant>>);
+
+impl FailLog {
+    const WINDOW: Duration = Duration::from_secs(60);
+    const LIMIT: usize = 5;
+
+    fn blocked(&self) -> bool {
+        let mut list = lock(&self.0);
+        list.retain(|t| t.elapsed() < Self::WINDOW);
+        list.len() >= Self::LIMIT
+    }
+
+    fn add(&self) {
+        lock(&self.0).push(Instant::now());
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Everything the threads share. No thread holds two of the locks at the same time.
+struct Node {
+    config: Config,
+    identity: Identity,
+    ledger: Mutex<Ledger>,
+    allowed: Mutex<Allowed>,
+    saved: Mutex<Saved>,
+    fails: FailLog,
+    stop: Arc<AtomicBool>,
+    /// The state and message of the connection to the master or Backup Master.
+    link: Mutex<(String, String)>,
+    /// How many servers are connected to this one.
+    connected: AtomicUsize,
+}
+
+impl Node {
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn group(&self) -> Option<Group> {
+        lock(&self.saved).group.clone()
+    }
+
+    fn change_saved(&self, change: impl FnOnce(&mut Saved)) {
+        let mut saved = lock(&self.saved);
+        let before = saved.clone();
+        change(&mut saved);
+        if *saved != before {
+            let _ = saved.save(&self.config.folder);
+        }
+    }
+
+    fn is_master(&self) -> bool {
+        self.group().is_some_and(|g| g.master.key == self.identity.public)
+    }
+
+    fn is_backup(&self) -> bool {
+        self.group().is_some_and(|g| g.is_backup(&self.identity.public))
+    }
+
+    /// Takes over a newer record from a server that is trusted to have it.
+    fn adopt(&self, new: Group) {
+        self.change_saved(|saved| {
+            if saved.group.as_ref().is_some_and(|g| g.version() >= new.version()) {
+                return;
+            }
+            // Nobody has to tell the master about itself.
+            saved.old_masters.retain(|p| p.key != new.master.key);
+            saved.group = Some(new);
+        });
+    }
+
+    fn set_link(&self, state: &str, message: &str) {
+        *lock(&self.link) = (state.to_string(), message.to_string());
+    }
+
+    /// Where this server listens, or `None` for a plain member.
+    fn listen_address(&self) -> Option<String> {
+        if let Role::Master { listen } = &self.config.role {
+            return Some(listen.clone());
+        }
+        let group = self.group()?;
+        let me = &self.identity.public;
+        let own = if group.master.key == *me {
+            Some(group.master)
+        } else {
+            group.backup.filter(|b| b.key == *me)
+        };
+        Some(format!("0.0.0.0:{}", port_of(&own?.address)?))
+    }
+
+    /// The addresses to try for the master: the group's, then the one in the settings.
+    fn master_addresses(&self, group: &Group) -> Vec<String> {
+        let mut list = vec![group.master.address.clone()];
+        if let Role::Member { master } = &self.config.role {
+            list.push(master.clone());
+        }
+        list.retain(|a| !a.trim().is_empty());
+        list.dedup();
+        list
+    }
+
+    /// Waits in small steps, so a stop is noticed quickly.
+    fn pause(&self, time: Duration) {
+        let started = Instant::now();
+        while started.elapsed() < time && !self.stopping() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // ----- requests from Arsenal -----
+
+    fn carry_out(&self, command: Command) {
+        match command {
+            Command::Promote => self.promote(),
+            // The list of allowed servers changes only on the master.
+            _ if !self.is_master() => {}
+            Command::Add(name) => {
+                // A refused name shows nowhere else, so Arsenal checks it first.
+                if name != self.config.server_id {
+                    let _ = lock(&self.allowed).add_code(&name, now_seconds());
+                }
+            }
+            Command::Remove(name) => {
+                lock(&self.allowed).remove(&name);
+                self.change_saved(|saved| {
+                    saved.old_masters.retain(|p| p.name != name);
+                    if let Some(g) = &mut saved.group {
+                        if g.backup.as_ref().is_some_and(|b| b.name == name) {
+                            g.backup = None;
+                            g.rev += 1;
+                        }
+                    }
+                });
+            }
+            Command::Backup(name, address) => {
+                if port_of(&address).is_none() {
+                    return;
+                }
+                let key = {
+                    let list = lock(&self.allowed);
+                    let Some(entry) = list.servers.iter().find(|s| s.name == name) else {
+                        return;
+                    };
+                    entry.key.clone()
+                };
+                self.change_saved(|saved| {
+                    if let Some(g) = &mut saved.group {
+                        g.backup = Some(Peer { name, key, address: address.trim().to_string() });
+                        g.rev += 1;
+                    }
+                });
+            }
+            Command::NoBackup => self.change_saved(|saved| {
+                if let Some(g) = &mut saved.group {
+                    if g.backup.take().is_some() {
+                        g.rev += 1;
+                    }
+                }
+            }),
+        }
+    }
+
+    /// The Backup Master becomes the master. The higher term makes the old one a member.
+    fn promote(&self) {
+        let Some(group) = self.group().filter(|g| g.is_backup(&self.identity.public)) else {
+            return;
+        };
+        // Without the list of allowed servers it would turn everyone away.
+        if lock(&self.allowed).by_key(&group.master.key).is_none() {
+            return;
+        }
+        let address = self.master_addresses(&group).into_iter().next().unwrap_or_default();
+        self.change_saved(|saved| {
+            saved.old_masters.retain(|p| p.key != group.master.key && p.key != self.identity.public);
+            saved.old_masters.push(Peer { address, ..group.master });
+            saved.group = Some(Group {
+                term: group.term + 1,
+                seat: group.rev,
+                rev: 0,
+                master: group.backup.unwrap_or_default(),
+                backup: None,
+            });
+        });
+    }
+
+    // ----- this server's own files -----
+
+    /// New changes from Pesticide go into the ledger, and the ledger goes into the inbox.
+    fn exchange_files(&self, last_inbox: &mut String) {
+        let me = &self.config.server_id;
+        let changes = read_outbox(&self.config.folder, me);
+        let text = {
+            let mut ledger = lock(&self.ledger);
+            let known = ledger.highest_number_from(me);
+            for change in changes {
+                // A change that could not be saved is tried again, and so are the ones after it.
+                if change.number > known && ledger.add(change, true).is_err() {
+                    break;
+                }
+            }
+            inbox_text(ledger.highest_number_from(me), &ledger.changes_not_from(me))
+        };
+        if text != *last_inbox && write_inbox(&self.config.folder, &text).is_ok() {
+            *last_inbox = text;
+        }
+    }
+
+    fn status(&self, problem: &str) -> StatusInfo {
+        let group = self.group().unwrap_or_default();
+        let count = lock(&self.ledger).entries.len();
+        let connected = self.connected.load(Ordering::Relaxed);
+        let (state, message) = lock(&self.link).clone();
+        let mut info = StatusInfo {
+            server: self.config.server_id.clone(),
+            master: group.master.name.clone(),
+            ..StatusInfo::default()
+        };
+        if group.master.key == self.identity.public {
+            info.role = "master".into();
+            info.state = "listening".into();
+            info.message = format!("{count} changes stored, servers connected: {connected}");
+            for old in &lock(&self.saved).old_masters {
+                info.message.push_str(&format!(". {} does not know the new master yet", old.name));
+            }
+        } else {
+            let is_backup = group.is_backup(&self.identity.public);
+            info.role = if is_backup { "backup" } else { "member" }.into();
+            info.state = state;
+            info.message = message;
+            if info.message.is_empty() {
+                info.message = format!("{count} changes stored");
+            }
+            if is_backup && connected > 0 {
+                info.message.push_str(&format!(", servers connected: {connected}"));
+            }
+        }
+        if !problem.is_empty() {
+            info.message = problem.to_string();
+        }
+        if let Some(b) = group.backup {
+            info.backup = b.name;
+            info.backup_address = b.address;
+        }
+        info
+    }
+}
+
+/// Runs until `stop` is set or a stop file appears. `bound` receives the address the service
 /// listens on, which is useful when the port is 0.
 pub fn run(
     config: Config,
@@ -139,502 +398,660 @@ pub fn run(
         }
     }
 
-    let status = Status::new(&config.folder, config.role.name(), &config.server_id);
-    status.write("starting", "");
-    let result = match config.role.clone() {
-        Role::Master { listen } => run_master(&config, &listen, &stop, &status, bound),
-        Role::Member { master } => run_member(&config, &master, &stop, &status),
+    let status = Status::new(&config.folder);
+    let server = config.server_id.clone();
+    let end = |state: &str, message: &str| {
+        status.write(&StatusInfo {
+            state: state.into(),
+            server: server.clone(),
+            message: message.into(),
+            ..StatusInfo::default()
+        });
     };
+    let result = run_node(config, &stop, &status, bound);
+    stop.store(true, Ordering::Relaxed);
     match &result {
-        Ok(()) => status.write("stopped", ""),
-        Err(err) => status.write("error", err),
+        Ok(()) => end("stopped", ""),
+        Err(err) => end("error", err),
     }
     result
 }
 
-fn stopping(stop: &AtomicBool, status: &Status) -> bool {
-    stop.load(Ordering::Relaxed) || status.stop_requested()
-}
-
-// ----- master -----
-
-/// Remembers recent wrong join codes, so a guesser is slowed down.
-#[derive(Default)]
-struct FailLog(Mutex<Vec<Instant>>);
-
-impl FailLog {
-    const WINDOW: Duration = Duration::from_secs(60);
-    const LIMIT: usize = 5;
-
-    fn blocked(&self) -> bool {
-        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        list.retain(|t| t.elapsed() < Self::WINDOW);
-        list.len() >= Self::LIMIT
-    }
-
-    fn add(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(Instant::now());
-    }
-}
-
-fn run_master(
-    config: &Config,
-    listen: &str,
+fn run_node(
+    config: Config,
     stop: &Arc<AtomicBool>,
     status: &Status,
     bound: Option<Sender<SocketAddr>>,
 ) -> Result<(), String> {
-    let listener =
-        TcpListener::bind(listen).map_err(|e| format!("Could not listen on {listen}: {e}"))?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    if let (Some(tx), Ok(addr)) = (bound, listener.local_addr()) {
-        let _ = tx.send(addr);
-    }
+    let folder = config.folder.clone();
+    let share = share_dir(&folder);
+    let identity = Identity::load_or_create(&folder)
+        .map_err(|e| format!("Could not read or create this server's key: {e}"))?;
+    let node = Arc::new(Node {
+        ledger: Mutex::new(open_ledger(&share)),
+        allowed: Mutex::new(Allowed::load(&folder)),
+        saved: Mutex::new(Saved::load(&folder)),
+        fails: FailLog::default(),
+        stop: Arc::clone(stop),
+        link: Mutex::new(("starting".into(), String::new())),
+        connected: AtomicUsize::new(0),
+        identity,
+        config,
+    });
+    // The key file from before the encryption.
+    let _ = fs::remove_file(share.join("member.key"));
+    start_group(&node);
 
-    let ledger = Arc::new(Mutex::new(Ledger::open(
-        share_dir(&config.folder).join("ledger.txt"),
-    )));
-    let allowed = Arc::new(Mutex::new(Allowed::load(&config.folder)));
-    let fails = Arc::new(FailLog::default());
-    let me = config.server_id.clone();
+    let client = Arc::clone(&node);
+    let client = thread::spawn(move || client_loop(&client));
+    let teller = Arc::clone(&node);
+    let teller = thread::spawn(move || {
+        while !teller.stopping() {
+            let old_masters = lock(&teller.saved).old_masters.clone();
+            for old in old_masters {
+                tell_old_master(&teller, &old);
+            }
+            teller.pause(Duration::from_secs(3));
+        }
+    });
+
+    let result = main_loop(&node, status, bound);
+    stop.store(true, Ordering::Relaxed);
+    let _ = client.join();
+    let _ = teller.join();
+    result
+}
+
+/// The ledger, with what a member kept in a file of its own for a short time.
+fn open_ledger(share: &Path) -> Ledger {
+    let mut ledger = Ledger::open(share.join("ledger.txt"));
+    let own = share.join("own.txt");
+    if let Ok(text) = fs::read_to_string(&own) {
+        if text.lines().filter_map(Change::parse).all(|c| ledger.add(c, true).is_ok()) {
+            let _ = fs::remove_file(own);
+        }
+    }
+    ledger
+}
+
+/// A master from the settings starts a group of its own when there is none.
+fn start_group(node: &Node) {
+    if matches!(node.config.role, Role::Master { .. }) {
+        node.change_saved(|saved| {
+            if saved.group.is_none() {
+                saved.group = Some(Group::new(&node.config.server_id, &node.identity.public));
+            }
+        });
+    }
+}
+
+/// Files, requests, the listener, and the status.
+fn main_loop(
+    node: &Arc<Node>,
+    status: &Status,
+    mut bound: Option<Sender<SocketAddr>>,
+) -> Result<(), String> {
+    let mut listener: Option<(String, TcpListener)> = None;
+    let mut last_bind: Option<Instant> = None;
+    let mut problem = String::new();
     let mut last_inbox = String::new();
-    let mut last_status = Instant::now() - Duration::from_secs(10);
-    let mut last_saved = String::new();
+    let mut last_list = lock(&node.allowed).to_text();
+    let mut last_status: Option<(Instant, StatusInfo)> = None;
 
     loop {
-        if stopping(stop, status) {
-            stop.store(true, Ordering::Relaxed);
+        if node.stopping() || status.stop_requested() {
             return Ok(());
         }
+        for command in commands::take(&node.config.folder) {
+            node.carry_out(command);
+        }
 
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let ledger = Arc::clone(&ledger);
-                let allowed = Arc::clone(&allowed);
-                let fails = Arc::clone(&fails);
-                let stop = Arc::clone(stop);
-                let folder = config.folder.clone();
-                let me = me.clone();
+        let wanted = node.listen_address();
+        if listener.as_ref().map(|(address, _)| address) != wanted.as_ref()
+            && last_bind.is_none_or(|t| t.elapsed() > Duration::from_secs(3))
+        {
+            listener = None;
+            problem.clear();
+            last_bind = None;
+            if let Some(address) = wanted {
+                let opened = TcpListener::bind(&address)
+                    .and_then(|l| l.set_nonblocking(true).map(|()| l));
+                match opened {
+                    Ok(open) => {
+                        if let (Some(tx), Ok(at)) = (bound.take(), open.local_addr()) {
+                            let _ = tx.send(at);
+                        }
+                        listener = Some((address, open));
+                    }
+                    Err(err) => {
+                        problem = format!("Could not listen on {address}: {err}");
+                        // Without its address a master from the settings is of no use.
+                        if last_status.is_none() && node.is_master() {
+                            return Err(problem);
+                        }
+                        last_bind = Some(Instant::now());
+                    }
+                }
+            }
+        }
+        if let Some((_, open)) = &listener {
+            while let Ok((stream, _)) = open.accept() {
+                let node = Arc::clone(node);
                 thread::spawn(move || {
-                    let _ = serve_member(stream, &ledger, &allowed, &fails, &folder, &stop, &me);
+                    let _ = serve(&node, stream);
                 });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(err) => return Err(format!("Listening failed: {err}")),
         }
 
-        // Requests from Arsenal, and the saved list of allowed servers.
         {
-            let mut list = allowed.lock().map_err(|_| "Allowed list lock failed".to_string())?;
-            let now = now_seconds();
-            for command in commands::take(&config.folder) {
-                match command {
-                    Command::Add(name) => {
-                        // A refused name shows nowhere else, so Arsenal checks it first.
-                        let _ = list.add_code(&name, now);
-                    }
-                    Command::Remove(name) => {
-                        list.remove(&name);
-                    }
-                }
-            }
-            list.purge(now);
+            let mut list = lock(&node.allowed);
+            list.purge(now_seconds());
             let text = list.to_text();
-            if text != last_saved && list.save(&config.folder).is_ok() {
-                last_saved = text;
+            if text != last_list && list.save(&node.config.folder).is_ok() {
+                last_list = text;
             }
         }
 
-        // This server's own changes go straight into the ledger.
+        node.exchange_files(&mut last_inbox);
+
+        let info = node.status(&problem);
+        if last_status
+            .as_ref()
+            .is_none_or(|(at, old)| *old != info || at.elapsed() >= Duration::from_secs(2))
         {
-            let mut ledger = ledger.lock().map_err(|_| "Ledger lock failed".to_string())?;
-            let known = ledger.highest_number_from(&me);
-            for change in read_outbox(&config.folder, &me) {
-                // A change that could not be saved is tried again, and so are the ones after it.
-                if change.number > known && ledger.add(change).is_err() {
-                    break;
-                }
-            }
-            let confirmed = ledger.highest_number_from(&me);
-            let text = inbox_text(confirmed, &ledger.changes_not_from(&me));
-            if text != last_inbox && write_inbox(&config.folder, &text).is_ok() {
-                last_inbox = text;
-            }
-        }
-
-        if last_status.elapsed() >= Duration::from_secs(2) {
-            let count = ledger.lock().map(|l| l.max_seq()).unwrap_or(0);
-            status.write("listening", &format!("{count} changes stored"));
-            last_status = Instant::now();
+            status.write(&info);
+            last_status = Some((Instant::now(), info));
         }
         thread::sleep(Duration::from_millis(200));
     }
 }
 
-/// One member's connection to the master. The member speaks first, either to join with a
-/// one-time code (`JOIN`) or to start a session with its key (`HELLO`).
-fn serve_member(
-    stream: TcpStream,
-    ledger: &Arc<Mutex<Ledger>>,
-    allowed: &Arc<Mutex<Allowed>>,
-    fails: &Arc<FailLog>,
-    folder: &Path,
-    stop: &AtomicBool,
-    me: &str,
-) -> std::io::Result<()> {
-    let mut conn = LineConn::new(stream)?;
+// ----- both sides of a connection -----
 
-    let started = Instant::now();
-    let first = loop {
-        if stop.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(10) {
-            return Ok(());
-        }
-        if let Some(line) = conn.recv()? {
-            break line;
-        }
-    };
-    let fields: Vec<&str> = first.split('\t').collect();
+/// How many changes are sent before reading again, so both sides never wait for each other.
+const BATCH: usize = 200;
+const READ_LINES: usize = 500;
+const MAX_OPENING: usize = 10_000;
 
-    if fields.len() == 3 && fields[0] == "JOIN" {
-        let (name, code) = (fields[1], fields[2]);
-        if fails.blocked() {
-            return conn.send("DENIED\tToo many wrong codes. Wait a minute");
+/// What the other side has, and how far this side is in its ledger.
+#[derive(Default)]
+struct Exchange {
+    has: HashMap<String, u64>,
+    next: usize,
+}
+
+impl Exchange {
+    /// The opening lines: who is the master, and what this side has.
+    fn open(node: &Node, conn: &mut SecureConn) -> io::Result<()> {
+        if let Some(group) = node.group() {
+            conn.send(&format!("GROUP\t{}", group.to_line()))?;
         }
-        let key = {
-            let mut list = allowed.lock().map_err(lock_error)?;
-            let key = if name == me {
-                None
-            } else {
-                list.redeem(code, name, now_seconds())
-            };
-            if key.is_some() {
-                let _ = list.save(folder);
-            }
-            key
-        };
-        return match key {
-            Some(key) => conn.send(&format!("JOINED\t{key}")),
-            None => {
-                fails.add();
-                conn.send("DENIED\tThe code was not accepted")
-            }
-        };
+        let have = lock(&node.ledger).highest.clone();
+        for (server, number) in have {
+            conn.send(&format!("HAVE\t{server}\t{number}"))?;
+        }
+        conn.send("READY")
     }
 
-    if !(fields.len() == 4 && fields[0] == "HELLO") {
+    fn take_have(&mut self, line: &str) {
+        let have = line.strip_prefix("HAVE\t").and_then(|r| r.split_once('\t'));
+        if let Some((server, number)) = have {
+            self.has.insert(server.to_string(), number.parse().unwrap_or(0));
+        }
+    }
+
+    /// Takes a `HAVE` or `CHANGE` line. Other lines are ignored.
+    fn take(&mut self, node: &Node, line: &str) -> io::Result<()> {
+        self.take_have(line);
+        if let Some(change) = line.strip_prefix("CHANGE\t").and_then(Change::parse) {
+            let number = self.has.entry(change.server.clone()).or_default();
+            *number = (*number).max(change.number);
+            lock(&node.ledger).add(change, false)?;
+        }
+        Ok(())
+    }
+
+    /// Sends what the other side lacks.
+    fn send_news(&mut self, node: &Node, conn: &mut SecureConn) -> io::Result<()> {
+        let mut news = Vec::new();
+        {
+            let ledger = lock(&node.ledger);
+            while self.next < ledger.entries.len() && news.len() < BATCH {
+                let change = &ledger.entries[self.next];
+                let has = self.has.entry(change.server.clone()).or_default();
+                if change.number > *has {
+                    *has = change.number;
+                    news.push(change.to_line());
+                }
+                self.next += 1;
+            }
+        }
+        for line in news {
+            conn.send(&format!("CHANGE\t{line}"))?;
+        }
+        Ok(())
+    }
+}
+
+// ----- the side that listens -----
+
+fn serve(node: &Node, stream: TcpStream) -> io::Result<()> {
+    match Incoming::read(stream)? {
+        Incoming::Join(pending) => serve_join(node, pending),
+        Incoming::Session(pending) => {
+            let conn = pending.accept_session(&node.identity)?;
+            serve_session(node, conn)
+        }
+    }
+}
+
+fn serve_join(node: &Node, pending: Pending) -> io::Result<()> {
+    let name = pending.name().to_string();
+    if !node.is_master() {
+        return pending.refuse("This server is not the master");
+    }
+    if node.fails.blocked() {
+        return pending.refuse("Too many wrong codes. Wait a minute");
+    }
+    let code = lock(&node.allowed).code_for(&name, now_seconds());
+    let Some(code) = code.filter(|_| valid_name(&name)) else {
+        node.fails.add();
+        return pending.refuse(BAD_CODE);
+    };
+    let mut conn = pending.accept_join(&node.identity, &code).inspect_err(|err| {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            node.fails.add();
+        }
+    })?;
+    let joined = {
+        let mut list = lock(&node.allowed);
+        list.redeem(&code, &name, &conn.peer, now_seconds()) && list.save(&node.config.folder).is_ok()
+    };
+    match node.group().filter(|_| joined) {
+        Some(group) => conn.send(&format!("JOINED\t{}", group.to_line()))?,
+        None => conn.send(&format!("DENIED\t{BAD_CODE}"))?,
+    }
+    conn.finish();
+    Ok(())
+}
+
+/// One server's connection to this one, the master or the Backup Master.
+fn serve_session(node: &Node, mut conn: SecureConn) -> io::Result<()> {
+    let peer = conn.peer.clone();
+    let mut exchange = Exchange::default();
+    let mut offered = None;
+    for count in 0.. {
+        let line = conn.wait()?;
+        if line == "READY" {
+            break;
+        }
+        if count > MAX_OPENING {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Too many opening lines"));
+        }
+        // Changes count only after the list was checked.
+        if let Some(record) = line.strip_prefix("GROUP\t") {
+            offered = Group::parse(record);
+        }
+        exchange.take_have(&line);
+    }
+    let is_listed = lock(&node.allowed).by_key(&peer).is_some();
+    if !is_listed {
+        conn.send("DENIED\tThis server is not on the list")?;
+        conn.finish();
         return Ok(());
     }
-    let (member, key) = (fields[1].to_string(), fields[3].to_string());
-    let mut sent_seq = fields[2].parse::<u64>().unwrap_or(0);
-    if member == me || !allowed.lock().map_err(lock_error)?.verify(&member, &key) {
-        fails.add();
-        return conn.send("DENIED\tThis server is not on the list");
+    if let Some(new) = offered {
+        judge(node, &peer, new);
     }
 
-    {
-        let ledger = ledger.lock().map_err(lock_error)?;
-        // A member that is ahead of this master (the master came back from an old backup)
-        // gets everything again. It ignores what it already has.
-        if sent_seq > ledger.max_seq() {
-            sent_seq = 0;
-        }
-        conn.send(&format!(
-            "OK\t{}\t{}",
-            ledger.max_seq(),
-            ledger.highest_number_from(&member)
-        ))?;
+    let is_serving = || node.is_master() || node.is_backup();
+    let mut sent_group = node.group();
+    if !is_serving() {
+        return send_away(node, conn);
     }
+    Exchange::open(node, &mut conn)?;
 
-    let mut last_check = Instant::now() - Duration::from_secs(5);
-    while !stop.load(Ordering::Relaxed) {
-        // Once a second: still on the list? Note that it is online.
-        if last_check.elapsed() >= Duration::from_secs(1) {
-            let mut list = allowed.lock().map_err(lock_error)?;
-            if !list.verify(&member, &key) {
-                drop(list);
-                return conn.send("DENIED\tThis server was removed from the list");
+    let _online = Online::new(&node.connected);
+    let mut sent_roster = String::new();
+    let mut last_check: Option<Instant> = None;
+    while !node.stopping() {
+        if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            let listed = {
+                let mut list = lock(&node.allowed);
+                list.touch(&peer, now_seconds(), &conn.address());
+                list.by_key(&peer).is_some()
+            };
+            if !listed {
+                conn.send("DENIED\tThis server was removed from the list")?;
+                conn.finish();
+                return Ok(());
             }
-            list.touch(&member, now_seconds());
-            last_check = Instant::now();
+            last_check = Some(Instant::now());
         }
-        if let Some(line) = conn.recv()? {
-            if let Some(rest) = line.strip_prefix("PUSH\t") {
-                if let Some(change) = Change::parse(rest) {
-                    if change.server == member {
-                        let id = change.id();
-                        ledger.lock().map_err(lock_error)?.add(change)?;
-                        conn.send(&format!("ACK\t{id}"))?;
-                    }
-                }
+        if !is_serving() {
+            return send_away(node, conn);
+        }
+        let group = node.group();
+        if group != sent_group {
+            if let Some(g) = &group {
+                conn.send(&format!("GROUP\t{}", g.to_line()))?;
+            }
+            sent_group = group.clone();
+        }
+        if node.is_master() && group.is_some_and(|g| g.is_backup(&peer)) {
+            let roster =
+                lock(&node.allowed).roster(&node.config.server_id, &node.identity.public);
+            if roster != sent_roster {
+                conn.send(&format!("ROSTER\t{roster}"))?;
+                sent_roster = roster;
             }
         }
-        let news = ledger.lock().map_err(lock_error)?.since(sent_seq);
-        for (seq, change) in news {
-            if change.server != member {
-                conn.send(&format!("CHANGE\t{seq}\t{}", change.to_line()))?;
+        for _ in 0..READ_LINES {
+            match conn.recv()? {
+                Some(line) => exchange.take(node, &line)?,
+                None => break,
             }
-            sent_seq = seq;
         }
+        exchange.send_news(node, &mut conn)?;
+        conn.keep_alive(node.config.timing.silence)?;
     }
     Ok(())
 }
 
-fn lock_error<T>(_: T) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, "lock failed")
-}
-
-// ----- member -----
-
-fn run_member(
-    config: &Config,
-    master: &str,
-    stop: &Arc<AtomicBool>,
-    status: &Status,
-) -> Result<(), String> {
-    let mut received: Vec<(u64, Change)> = Vec::new();
-    let mut own = read_own(&config.folder, &config.server_id);
-    let mut confirmed = 0u64;
-    let mut last_inbox = String::new();
-
-    // The inbox file tells Pesticide that Arsenal is present, so it exists from the start.
-    let first = inbox_text(0, &[]);
-    if !config.folder.join(INBOX).exists() {
-        write_inbox(&config.folder, &first).map_err(|e| format!("Could not write the inbox: {e}"))?;
-        last_inbox = first;
-    }
-
-    loop {
-        if stopping(stop, status) {
-            stop.store(true, Ordering::Relaxed);
-            return Ok(());
-        }
-        match read_key(&config.folder) {
-            None if config.join_code.trim().is_empty() => {
-                status.write("needs code", "Enter the join code from the master");
-            }
-            None => {
-                status.write("joining", master);
-                match join(master, &config.server_id, config.join_code.trim()) {
-                    Ok(key) => match fs::write(key_path(&config.folder), format!("{key}\n")) {
-                        Ok(()) => status.write("joined", "Joined. Connecting"),
-                        Err(err) => status.write("error", &format!("Could not save the key: {err}")),
-                    },
-                    Err(err) => status.write("denied", &err.to_string()),
-                }
-            }
-            Some(key) => {
-                status.write("connecting", master);
-                match connect(master) {
-                    Ok(stream) => {
-                        let outcome = member_session(
-                            config,
-                            &key,
-                            stream,
-                            stop,
-                            status,
-                            &mut received,
-                            &mut own,
-                            &mut confirmed,
-                            &mut last_inbox,
-                        );
-                        if let Err(err) = outcome {
-                            status.write("disconnected", &err.to_string());
-                        }
-                    }
-                    Err(err) => status.write("disconnected", &format!("{master}: {err}")),
-                }
-            }
-        }
-        // Wait before trying again, but notice a stop request quickly.
-        for _ in 0..15 {
-            if stopping(stop, status) {
-                stop.store(true, Ordering::Relaxed);
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(200));
-        }
-    }
-}
-
-/// Every change this member has sent. A master that comes back from an old backup gets them again.
-fn own_path(folder: &Path) -> PathBuf {
-    share_dir(folder).join("own.txt")
-}
-
-fn read_own(folder: &Path, server_id: &str) -> Vec<Change> {
-    fs::read_to_string(own_path(folder))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(Change::parse)
-        .filter(|c| c.server == server_id)
-        .collect()
-}
-
-fn key_path(folder: &Path) -> PathBuf {
-    share_dir(folder).join("member.key")
-}
-
-fn read_key(folder: &Path) -> Option<String> {
-    let text = fs::read_to_string(key_path(folder)).ok()?;
-    let key = text.trim().to_string();
-    (!key.is_empty()).then_some(key)
-}
-
-/// Joins the group with a one-time code and returns the key the master gives this server.
-fn join(master: &str, server_id: &str, code: &str) -> std::io::Result<String> {
-    let mut conn = LineConn::new(connect(master)?)?;
-    conn.send(&format!("JOIN\t{server_id}\t{code}"))?;
-    let started = Instant::now();
-    loop {
-        if started.elapsed() > Duration::from_secs(10) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "The master did not answer",
-            ));
-        }
-        if let Some(line) = conn.recv()? {
-            return match line.split_once('\t') {
-                Some(("JOINED", key)) if !key.is_empty() => Ok(key.to_string()),
-                Some(("DENIED", why)) => Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    why.to_string(),
-                )),
-                _ => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Unexpected answer from the master",
-                )),
-            };
-        }
-    }
-}
-
-fn connect(master: &str) -> std::io::Result<TcpStream> {
-    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "address not found");
-    for addr in master.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last = err,
-        }
-    }
-    Err(last)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn member_session(
-    config: &Config,
-    key: &str,
-    stream: TcpStream,
-    stop: &Arc<AtomicBool>,
-    status: &Status,
-    received: &mut Vec<(u64, Change)>,
-    own: &mut Vec<Change>,
-    confirmed: &mut u64,
-    last_inbox: &mut String,
-) -> std::io::Result<()> {
-    let mut conn = LineConn::new(stream)?;
-    let last_seq = received.iter().map(|(s, _)| *s).max().unwrap_or(0);
-    conn.send(&format!("HELLO\t{}\t{last_seq}\t{key}", config.server_id))?;
-
-    let started = Instant::now();
-    let mut pushed = loop {
-        if stop.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(10) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "The master did not answer",
-            ));
-        }
-        if let Some(line) = conn.recv()? {
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() == 3 && fields[0] == "OK" {
-                break fields[2].parse::<u64>().unwrap_or(0);
-            }
-            if fields[0] == "DENIED" {
-                // The key no longer works, so a new join code is needed.
-                let _ = fs::remove_file(key_path(&config.folder));
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    fields.get(1).copied().unwrap_or("Not allowed").to_string(),
-                ));
-            }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Unexpected answer from the master",
-            ));
-        }
+/// The master looks at the record of a server that connects to it. Only its Backup Master can
+/// report a promotion. Any other newer record is overruled with a higher number, so that this
+/// server stays the only master.
+fn judge(node: &Node, peer: &str, new: Group) {
+    let me = &node.identity.public;
+    let Some(group) = node.group().filter(|g| g.master.key == *me && g.version() < new.version())
+    else {
+        return;
     };
-    *confirmed = (*confirmed).max(pushed);
-    status.write("connected", "");
-    let mut last_status = Instant::now();
+    if new.master.key == *me {
+        // This master came back from an old backup: its own record has to be the newest.
+        node.change_saved(|saved| {
+            if let Some(g) = &mut saved.group {
+                (g.term, g.seat, g.rev) = (new.term, new.seat, new.rev.saturating_add(1));
+            }
+        });
+    } else if group.is_backup(peer) {
+        node.adopt(new);
+    } else {
+        node.change_saved(|saved| {
+            if let Some(g) = &mut saved.group {
+                (g.term, g.seat) = (new.term.saturating_add(1), 0);
+            }
+        });
+    }
+}
 
-    loop {
-        if stopping(stop, status) {
-            stop.store(true, Ordering::Relaxed);
-            return Ok(());
+/// Tells a member who the master is now.
+fn send_away(node: &Node, mut conn: SecureConn) -> io::Result<()> {
+    if let Some(group) = node.group() {
+        conn.send(&format!("GROUP\t{}", group.to_line()))?;
+    }
+    conn.send("MOVED")?;
+    conn.finish();
+    Ok(())
+}
+
+/// Counts a connected server for as long as it lives.
+struct Online<'a>(&'a AtomicUsize);
+
+impl<'a> Online<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Online<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+// ----- the side that connects -----
+
+/// Why a session with the master or Backup Master ended without an error.
+#[derive(PartialEq)]
+enum End {
+    /// Someone else is the master now, or the master can be reached again.
+    Moved,
+    /// The master took this server off its list.
+    Removed,
+    Stopped,
+}
+
+fn client_loop(node: &Node) {
+    let retry = Duration::from_secs(3).min(node.config.timing.failback);
+    let mut lost_since = Instant::now();
+    let mut refused_code = false;
+    while !node.stopping() {
+        if !refused_code {
+            refused_code = join_if_asked(node);
+        }
+        let Some(group) = node.group() else {
+            if matches!(node.config.role, Role::Master { .. }) {
+                start_group(node);
+            } else if node.config.join_code.trim().is_empty() {
+                node.set_link("needs code", "Enter the join code from the master");
+            } else if refused_code || is_used_code(node) {
+                node.set_link("needs code", "The join code does not work. Enter a new one");
+            }
+            node.pause(retry);
+            continue;
+        };
+        if group.master.key == node.identity.public {
+            node.pause(retry);
+            continue;
         }
 
-        while let Some(line) = conn.recv()? {
-            let fields: Vec<&str> = line.splitn(3, '\t').collect();
-            match fields.as_slice() {
-                ["CHANGE", seq, rest] => {
-                    if let (Ok(seq), Some(change)) = (seq.parse::<u64>(), Change::parse(rest)) {
-                        if !received.iter().any(|(_, c)| c.id() == change.id()) {
-                            received.push((seq, change));
-                        }
+        let mut end = try_server(node, &group, false);
+        if matches!(end, Some(Ok(_))) {
+            lost_since = Instant::now();
+        }
+        let use_backup = lost_since.elapsed() >= node.config.timing.failover;
+        if !matches!(end, Some(Ok(_))) && use_backup && !group.is_backup(&node.identity.public) {
+            if let Some(result @ Ok(_)) = try_server(node, &group, true) {
+                end = Some(result);
+            }
+        }
+        match end {
+            Some(Ok(End::Moved)) => continue,
+            Some(Ok(End::Removed)) => {
+                node.change_saved(|saved| saved.group = None);
+                node.set_link("denied", "The master took this server off its list");
+            }
+            _ => {}
+        }
+        node.pause(retry);
+    }
+}
+
+fn is_used_code(node: &Node) -> bool {
+    normalize_code(&node.config.join_code) == lock(&node.saved).used_code
+}
+
+/// Joins when the settings have a code that was not used yet. True when the code was refused.
+fn join_if_asked(node: &Node) -> bool {
+    let code = normalize_code(&node.config.join_code);
+    let Role::Member { master } = &node.config.role else {
+        return false;
+    };
+    if code.is_empty() || is_used_code(node) || node.is_master() {
+        return false;
+    }
+    if node.group().is_none() {
+        node.set_link("joining", master);
+    }
+    let joined = SecureConn::join(master, &node.identity, &node.config.server_id, &code)
+        .and_then(|mut conn| {
+            let line = conn.wait()?;
+            line.strip_prefix("JOINED\t")
+                .and_then(Group::parse)
+                .filter(|g| g.master.key == conn.peer)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, BAD_CODE))
+        });
+    match joined {
+        Ok(group) => {
+            node.change_saved(|saved| {
+                *saved = Saved { group: Some(group), old_masters: Vec::new(), used_code: code };
+            });
+            node.set_link("joined", "Joined. Connecting");
+            false
+        }
+        Err(err) => {
+            if node.group().is_none() {
+                node.set_link("denied", &format!("{master}: {err}"));
+            }
+            err.kind() == io::ErrorKind::PermissionDenied && err.to_string() == BAD_CODE
+        }
+    }
+}
+
+/// Connects to the master or the Backup Master and stays connected. `None` when there is no
+/// address to try, and an error when no connection came about.
+fn try_server(node: &Node, group: &Group, backup: bool) -> Option<io::Result<End>> {
+    let (peer, addresses) = if backup {
+        let peer = group.backup.clone()?;
+        let address = peer.address.clone();
+        (peer, vec![address])
+    } else {
+        (group.master.clone(), node.master_addresses(group))
+    };
+    let mut last = None;
+    for address in addresses {
+        if node.stopping() {
+            return Some(Ok(End::Stopped));
+        }
+        let mut is_open = false;
+        let result = SecureConn::dial(&address, &node.identity, &peer.key)
+            .and_then(|conn| session(node, conn, &peer, backup, &mut is_open));
+        match result {
+            Err(err) => {
+                node.set_link("disconnected", &format!("{} at {address}: {err}", peer.name));
+                if is_open {
+                    // It worked until now, so the time without a master starts here.
+                    return Some(Ok(End::Stopped));
+                }
+                last = Some(Err(err));
+            }
+            ok => return Some(ok),
+        }
+    }
+    last
+}
+
+/// A session with the master or the Backup Master. `is_open` is set once it is under way.
+fn session(
+    node: &Node,
+    mut conn: SecureConn,
+    peer: &Peer,
+    backup: bool,
+    is_open: &mut bool,
+) -> io::Result<End> {
+    let mut exchange = Exchange::default();
+    Exchange::open(node, &mut conn)?;
+    let mut last_probe = Instant::now();
+    let mut last_line = Instant::now();
+    loop {
+        if node.stopping() {
+            return Ok(End::Stopped);
+        }
+        for _ in 0..READ_LINES {
+            let Some(line) = conn.recv()? else {
+                break;
+            };
+            last_line = Instant::now();
+            let (word, rest) = line.split_once('\t').unwrap_or((&line, ""));
+            match word {
+                "READY" => {
+                    *is_open = true;
+                    let message = if backup { format!("Using the Backup Master {}", peer.name) } else { String::new() };
+                    node.set_link("connected", &message);
+                }
+                "GROUP" => {
+                    if let Some(new) = Group::parse(rest) {
+                        node.adopt(new);
                     }
                 }
-                ["DENIED", why] => {
-                    let _ = fs::remove_file(key_path(&config.folder));
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        why.to_string(),
-                    ));
+                "ROSTER" if !backup => {
+                    lock(&node.allowed).set_roster(rest, &node.identity.public);
                 }
-                ["ACK", id] => {
-                    if let Some(number) = id
-                        .rsplit_once('-')
-                        .and_then(|(server, n)| (server == config.server_id).then_some(n))
-                        .and_then(|n| n.parse::<u64>().ok())
-                    {
-                        *confirmed = (*confirmed).max(number);
+                "MOVED" => {
+                    let is_same = node.group().is_some_and(|g| g.master.key == peer.key || backup);
+                    if is_same {
+                        return Err(io::Error::new(io::ErrorKind::Other, "It does not serve members now"));
                     }
+                    return Ok(End::Moved);
                 }
+                // Only the master decides who is on the list.
+                "DENIED" if !backup => return Ok(End::Removed),
+                "DENIED" => {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, rest.to_string()))
+                }
+                _ => exchange.take(node, &line)?,
+            }
+        }
+        let Some(group) = node.group() else {
+            return Ok(End::Moved);
+        };
+        let still_right = if backup { group.is_backup(&peer.key) } else { group.master.key == peer.key };
+        if !still_right {
+            return Ok(End::Moved);
+        }
+        if *is_open {
+            exchange.send_news(node, &mut conn)?;
+        } else if last_line.elapsed() > Duration::from_secs(10) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "The other server did not answer"));
+        }
+        conn.keep_alive(node.config.timing.silence)?;
+
+        if backup && last_probe.elapsed() >= node.config.timing.failback {
+            let is_back = node
+                .master_addresses(&group)
+                .iter()
+                .any(|a| SecureConn::dial(a, &node.identity, &group.master.key).is_ok());
+            if is_back {
+                return Ok(End::Moved);
+            }
+            last_probe = Instant::now();
+        }
+    }
+}
+
+/// After a promotion: finds the old master and tells it, so that it becomes a member. What it
+/// answers counts, because it knows whether this server was still its Backup Master.
+fn tell_old_master(node: &Node, old: &Peer) {
+    let answer = SecureConn::dial(&old.address, &node.identity, &old.key).and_then(|mut conn| {
+        Exchange::open(node, &mut conn)?;
+        let mut theirs = None;
+        loop {
+            let line = conn.wait()?;
+            match line.split_once('\t').unwrap_or((&line, "")) {
+                ("GROUP", rest) => theirs = Group::parse(rest),
+                ("READY" | "MOVED", _) => return Ok(theirs),
+                // It has another master by now, and this server is not on its list.
+                ("DENIED", _) => return Ok(node.group()),
                 _ => {}
             }
         }
-
-        let saved = own.iter().map(|c| c.number).max().unwrap_or(0);
-        for change in read_outbox(&config.folder, &config.server_id) {
-            if change.number > saved {
-                append_line(&own_path(&config.folder), &change.to_line())?;
-                own.push(change);
-            }
-        }
-        for change in own.iter() {
-            if change.number > pushed {
-                conn.send(&format!("PUSH\t{}", change.to_line()))?;
-                pushed = change.number;
-            }
-        }
-
-        let changes: Vec<Change> = received.iter().map(|(_, c)| c.clone()).collect();
-        let text = inbox_text(*confirmed, &changes);
-        if text != *last_inbox && write_inbox(&config.folder, &text).is_ok() {
-            *last_inbox = text;
-        }
-
-        if last_status.elapsed() >= Duration::from_secs(2) {
-            status.write("connected", &format!("{} changes received", received.len()));
-            last_status = Instant::now();
-        }
+    });
+    let (Ok(Some(theirs)), Some(mine)) = (answer, node.group()) else {
+        return;
+    };
+    if theirs.version() >= mine.version() {
+        node.change_saved(|saved| saved.old_masters.retain(|p| p.key != old.key));
+        node.adopt(theirs);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::OUTBOX;
-    use crate::allowed::Allowed;
-    use std::path::Path;
+    use crate::files::{INBOX, OUTBOX};
+    use std::io::{Read, Write};
     use std::sync::mpsc;
 
     fn temp_folder(tag: &str) -> PathBuf {
@@ -686,14 +1103,137 @@ mod tests {
         fs::read_to_string(dir.join(INBOX)).unwrap_or_default()
     }
 
+    const FAST: Timing = Timing {
+        failover: Duration::from_millis(1500),
+        failback: Duration::from_millis(700),
+        silence: Duration::from_secs(3),
+    };
+
+    /// A service under test. Dropping it stops it.
+    struct Server {
+        dir: PathBuf,
+        config: Config,
+        run: Option<(Arc<AtomicBool>, thread::JoinHandle<Result<(), String>>)>,
+        addr: String,
+    }
+
+    impl Server {
+        fn start(&mut self) {
+            let (tx, rx) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (config, flag) = (self.config.clone(), Arc::clone(&stop));
+            self.run = Some((stop, thread::spawn(move || run(config, flag, Some(tx)))));
+            if let Role::Master { listen } = &mut self.config.role {
+                // The same port after a restart.
+                self.addr = rx.recv_timeout(Duration::from_secs(5)).unwrap().to_string();
+                *listen = self.addr.clone();
+            }
+        }
+
+        fn stop(&mut self) {
+            if let Some((stop, handle)) = self.run.take() {
+                stop.store(true, Ordering::Relaxed);
+                handle.join().unwrap().unwrap();
+            }
+        }
+
+        fn command(&self, command: Command) {
+            commands::send(&self.dir, &command).unwrap();
+        }
+
+        fn info(&self) -> StatusInfo {
+            StatusInfo::read(&self.dir).unwrap_or_default()
+        }
+
+        /// Pesticide adds a ban or un-ban. Like the mod, it deletes what is confirmed.
+        fn report(&self, change: Change) {
+            write_outbox(&self.dir, &[change.clone()]);
+            assert!(wait_for(|| inbox(&self.dir).contains(&format!("Received; {}\n", change.number))));
+            write_outbox(&self.dir, &[]);
+        }
+
+        fn sees(&self, id: &str) -> bool {
+            wait_for(|| inbox(&self.dir).contains(&format!("; {id};")))
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            if let Some((stop, handle)) = self.run.take() {
+                stop.store(true, Ordering::Relaxed);
+                let _ = handle.join();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn server(test: &str, name: &str, role: Role, code: String) -> Server {
+        let dir = temp_folder(&format!("{test}-{name}"));
+        let config = Config {
+            folder: dir.clone(),
+            server_id: name.into(),
+            role,
+            join_code: code,
+            timing: FAST,
+        };
+        let mut server = Server { dir, config, run: None, addr: String::new() };
+        server.start();
+        server
+    }
+
+    fn master(test: &str) -> Server {
+        server(test, "M", Role::Master { listen: "127.0.0.1:0".into() }, String::new())
+    }
+
+    fn new_code(master: &Server, name: &str) -> String {
+        master.command(Command::Add(name.into()));
+        let find = || Allowed::load(&master.dir).codes.into_iter().find(|c| c.name == name);
+        assert!(wait_for(|| find().is_some()));
+        find().unwrap().code
+    }
+
+    fn member(test: &str, name: &str, master: &Server) -> Server {
+        let role = Role::Member { master: master.addr.clone() };
+        let s = server(test, name, role, new_code(master, name));
+        assert!(wait_for(|| s.info().state == "connected"), "{name}: {:?}", s.info());
+        s
+    }
+
+    /// Chooses `backup` as the Backup Master and waits until it has the list and all know it.
+    fn choose_backup(master: &Server, backup: &Server, others: &[&Server]) {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let name = backup.config.server_id.clone();
+        master.command(Command::Backup(name.clone(), format!("127.0.0.1:{port}")));
+        assert!(wait_for(|| backup.info().role == "backup"));
+        assert!(wait_for(|| Allowed::load(&backup.dir).servers.len()
+            == Allowed::load(&master.dir).servers.len()));
+        for s in others {
+            assert!(wait_for(|| s.info().backup == name));
+        }
+    }
+
     #[test]
     fn the_ledger_ignores_a_change_it_already_has() {
         let mut ledger = Ledger::default();
-        assert_eq!(ledger.add(ban("A", 1, 5, "BAN", "p")).unwrap(), Some(1));
-        assert_eq!(ledger.add(ban("A", 1, 5, "BAN", "p")).unwrap(), None);
-        assert_eq!(ledger.add(ban("A", 2, 6, "BAN", "q")).unwrap(), Some(2));
+        assert!(ledger.add(ban("A", 1, 5, "BAN", "p"), true).unwrap());
+        assert!(!ledger.add(ban("A", 1, 5, "BAN", "p"), true).unwrap());
+        assert!(ledger.add(ban("A", 2, 6, "BAN", "q"), true).unwrap());
         assert_eq!(ledger.highest_number_from("A"), 2);
-        assert_eq!(ledger.since(1).len(), 1);
+        assert_eq!(ledger.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_saved_is_not_accepted() {
+        let dir = temp_folder("nosave");
+        // A folder in place of the file cannot be written to.
+        let mut ledger = Ledger { file: Some(dir.clone()), ..Ledger::default() };
+        assert!(ledger.add(ban("A", 1, 5, "BAN", "p"), true).is_err());
+        assert_eq!(ledger.highest_number_from("A"), 0);
+        let path = dir.join("ledger.txt");
+        ledger.file = Some(path.clone());
+        assert!(ledger.add(ban("A", 1, 5, "BAN", "p"), true).unwrap());
+        assert_eq!(Ledger::open(path).highest_number_from("A"), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -704,273 +1244,372 @@ mod tests {
             server_id: "S".into(),
             role: Role::Master { listen: "127.0.0.1:0".into() },
             join_code: String::new(),
+            timing: FAST,
         };
-        let result = run(config, Arc::new(AtomicBool::new(false)), None);
-        assert!(result.is_err());
+        assert!(run(config, Arc::new(AtomicBool::new(false)), None).is_err());
         assert!(!dir.exists());
     }
 
-    /// Starts a service in a thread. Returns its stop flag and handle.
-    fn start(config: Config) -> (Arc<AtomicBool>, thread::JoinHandle<Result<(), String>>) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let run_stop = Arc::clone(&stop);
-        (stop, thread::spawn(move || run(config, run_stop, None)))
+    #[test]
+    fn a_ban_on_one_server_reaches_the_others_and_back() {
+        let m = master("basic");
+        let n = member("basic", "N", &m);
+        let o = member("basic", "O", &m);
+        m.report(ban("M", 1, 100, "BAN", "player-a"));
+        n.report(ban("N", 1, 200, "BAN", "player-b"));
+        assert!(n.sees("M-1") && o.sees("M-1") && o.sees("N-1") && m.sees("N-1"));
+        // A change never comes back to the server it came from.
+        assert!(!inbox(&n.dir).contains("player-b"));
+
+        n.report(ban("N", 2, 300, "UNBAN", "player-b"));
+        assert!(o.sees("N-2") && m.sees("N-2"));
+        assert!(!inbox(&m.dir).contains("; N-1;"));
+
+        // The code worked once.
+        let list = Allowed::load(&m.dir);
+        assert_eq!((list.servers.len(), list.codes.len()), (2, 0));
+
+        // Removing a server on the master cuts it off. Its old code does not help it.
+        m.command(Command::Remove("N".into()));
+        assert!(wait_for(|| n.info().state == "needs code"), "{:?}", n.info());
+        m.report(ban("M", 2, 400, "BAN", "player-c"));
+        assert!(o.sees("M-2"));
+        assert!(!inbox(&n.dir).contains("; M-2;"));
     }
 
-    fn start_master(dir: &Path, listen: &str) -> (Arc<AtomicBool>, thread::JoinHandle<Result<(), String>>, SocketAddr) {
-        let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let run_stop = Arc::clone(&stop);
-        let config = Config {
-            folder: dir.to_path_buf(),
-            server_id: "M".into(),
-            role: Role::Master { listen: listen.into() },
-            join_code: String::new(),
-        };
-        let handle = thread::spawn(move || run(config, run_stop, Some(tx)));
-        let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        (stop, handle, addr)
+    #[test]
+    fn a_removed_server_joins_again_with_a_new_code() {
+        let m = master("again");
+        let mut n = member("again", "N", &m);
+        m.command(Command::Remove("N".into()));
+        assert!(wait_for(|| n.info().state == "needs code"));
+        n.stop();
+        n.config.join_code = new_code(&m, "N");
+        n.start();
+        assert!(wait_for(|| n.info().state == "connected"), "{:?}", n.info());
     }
 
-    fn join_member(master_dir: &Path, member_dir: &Path, name: &str, addr: SocketAddr)
-        -> (Arc<AtomicBool>, thread::JoinHandle<Result<(), String>>)
-    {
-        commands::send(master_dir, &Command::Add(name.into())).unwrap();
-        assert!(wait_for(|| Allowed::load(master_dir).codes.iter().any(|c| c.name == name)));
-        let code = Allowed::load(master_dir)
-            .codes
-            .iter()
-            .find(|c| c.name == name)
-            .unwrap()
-            .code
-            .clone();
-        start(Config {
-            folder: member_dir.to_path_buf(),
-            server_id: name.into(),
-            role: Role::Member { master: addr.to_string() },
-            join_code: code,
-        })
+    #[test]
+    fn nobody_joins_or_connects_without_a_valid_code() {
+        let m = master("guess");
+        let real = new_code(&m, "N");
+        let me = temp_folder("guess-key");
+        fs::create_dir_all(share_dir(&me)).unwrap();
+        let me = Identity::load_or_create(&me).unwrap();
+        let master_key = Saved::load(&m.dir).group.unwrap().master.key;
+
+        // A server that never joined is not on the list.
+        let mut conn = SecureConn::dial(&m.addr, &me, &master_key).unwrap();
+        conn.send("HAVE\tN\t1").unwrap();
+        conn.send("READY").unwrap();
+        assert!(conn.wait().unwrap().starts_with("DENIED"));
+        // A server with another key than expected is noticed.
+        assert!(SecureConn::dial(&m.addr, &me, &me.public).is_err());
+
+        for _ in 0..5 {
+            let err = SecureConn::join(&m.addr, &me, "N", "AAAA-AAAA-AAAA").err().unwrap();
+            assert_eq!(err.to_string(), BAD_CODE);
+        }
+        // Even the right code is refused during the wait.
+        let err = SecureConn::join(&m.addr, &me, "N", &real).err().unwrap();
+        assert!(err.to_string().contains("Too many"), "{err}");
+        assert!(Allowed::load(&m.dir).servers.is_empty());
+    }
+
+    /// Passes a connection on and keeps a copy of everything. `open` false: goes silent.
+    fn listen_in(target: String) -> (String, Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let open = Arc::new(AtomicBool::new(true));
+        let (log, gate) = (Arc::clone(&seen), Arc::clone(&open));
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let Ok(out) = TcpStream::connect(&target) else { continue };
+                for (mut a, mut b) in
+                    [(stream.try_clone().unwrap(), out.try_clone().unwrap()), (out, stream)]
+                {
+                    let (log, gate) = (Arc::clone(&log), Arc::clone(&gate));
+                    thread::spawn(move || {
+                        let mut chunk = [0u8; 4096];
+                        while let Ok(n) = a.read(&mut chunk) {
+                            if n == 0 {
+                                let _ = b.shutdown(std::net::Shutdown::Both);
+                                return;
+                            }
+                            if gate.load(Ordering::Relaxed) {
+                                log.lock().unwrap().extend_from_slice(&chunk[..n]);
+                                if b.write_all(&chunk[..n]).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        (addr, seen, open)
+    }
+
+    #[test]
+    fn nothing_on_the_network_is_readable() {
+        let m = master("wire");
+        let (addr, seen, _) = listen_in(m.addr.clone());
+        let code = new_code(&m, "N");
+        let n = server("wire", "N", Role::Member { master: addr }, code.clone());
+        n.report(ban("N", 1, 100, "BAN", "player-a"));
+        m.report(ban("M", 1, 200, "BAN", "player-b"));
+        assert!(m.sees("N-1") && n.sees("M-1"));
+        let bytes = seen.lock().unwrap().clone();
+        assert!(bytes.len() > 500);
+        let text = String::from_utf8_lossy(&bytes).to_lowercase();
+        for secret in ["player", "change", "ready", &code.to_lowercase(), &normalize_code(&code).to_lowercase()] {
+            assert!(!text.contains(secret), "{secret} is readable");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_goes_silent_counts_as_lost() {
+        let m = master("silent");
+        let (addr, _, open) = listen_in(m.addr.clone());
+        let code = new_code(&m, "N");
+        let n = server("silent", "N", Role::Member { master: addr }, code);
+        assert!(wait_for(|| n.info().state == "connected"));
+        // An idle connection stays up.
+        thread::sleep(FAST.silence + Duration::from_secs(1));
+        assert_eq!(n.info().state, "connected");
+        open.store(false, Ordering::Relaxed);
+        assert!(wait_for(|| n.info().state == "disconnected"), "{:?}", n.info());
+        open.store(true, Ordering::Relaxed);
+        assert!(wait_for(|| n.info().state == "connected"), "{:?}", n.info());
     }
 
     #[test]
     fn changes_made_while_the_master_is_offline_arrive_when_it_returns() {
-        let master_dir = temp_folder("off-master");
-        let member_dir = temp_folder("off-member");
-        let other_dir = temp_folder("off-other");
+        let mut m = master("offline");
+        let n = member("offline", "N", &m);
+        let o = member("offline", "O", &m);
+        m.stop();
+        n.report(ban("N", 1, 500, "BAN", "player-x"));
+        assert!(!inbox(&o.dir).contains("; N-1;"));
+        m.start();
+        assert!(o.sees("N-1") && m.sees("N-1"));
+    }
 
-        let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
-        let (n_stop, n_handle) = join_member(&master_dir, &member_dir, "N", addr);
-        let (o_stop, o_handle) = join_member(&master_dir, &other_dir, "O", addr);
-        assert!(wait_for(|| inbox(&member_dir).starts_with("Version; ")));
+    #[test]
+    fn a_master_restored_from_an_old_backup_gets_everything_again() {
+        let mut m = master("restored");
+        let mut n = member("restored", "N", &m);
+        let o = member("restored", "O", &m);
+        m.report(ban("M", 1, 10, "BAN", "player-1"));
+        n.report(ban("N", 1, 20, "BAN", "player-2"));
+        m.report(ban("M", 2, 30, "BAN", "player-3"));
+        assert!(n.sees("M-2") && o.sees("M-2") && o.sees("N-1"));
+        m.stop();
+        n.stop();
+        // The master lost everything it had stored, and N, which made one of the bans, is offline.
+        fs::remove_file(share_dir(&m.dir).join("ledger.txt")).unwrap();
+        fs::remove_file(m.dir.join(INBOX)).unwrap();
+        m.start();
+        assert!(m.sees("N-1"));
+        // Its own numbers go on where they were.
+        assert!(wait_for(|| inbox(&m.dir).contains("Received; 2\n")));
+        m.report(ban("M", 3, 40, "BAN", "player-4"));
+        n.start();
+        assert!(o.sees("M-3") && n.sees("M-3"));
+    }
 
-        // The master goes offline. Server N bans a player in the meantime.
-        m_stop.store(true, Ordering::Relaxed);
-        m_handle.join().unwrap().unwrap();
-        write_outbox(&member_dir, &[ban("N", 1, 500, "BAN", "player-x")]);
+    #[test]
+    fn a_large_ledger_arrives_whole() {
+        let mut m = master("large");
+        m.stop();
+        let mut text = String::new();
+        for i in 1..=3000 {
+            text.push_str(&format!("{i}\t{}\n", ban("M", i, i as i64, "BAN", &format!("p{i}")).to_line()));
+        }
+        fs::write(share_dir(&m.dir).join("ledger.txt"), text).unwrap();
+        m.start();
+        let n = member("large", "N", &m);
+        assert!(wait_for(|| inbox(&n.dir).matches("\nBan; ").count() == 3000));
+    }
+
+    #[test]
+    fn the_backup_master_passes_changes_on_while_the_master_is_offline() {
+        let mut m = master("backup");
+        let b = member("backup", "B", &m);
+        let n = member("backup", "N", &m);
+        let o = member("backup", "O", &m);
+        m.report(ban("M", 1, 10, "BAN", "player-1"));
+        choose_backup(&m, &b, &[&n, &o]);
+        // Only public keys were copied, and no join codes.
+        let copy = fs::read_to_string(share_dir(&b.dir).join("servers.txt")).unwrap();
+        for s in [&m, &n, &o] {
+            let key = fs::read_to_string(share_dir(&s.dir).join("identity.key")).unwrap();
+            let mut lines = key.lines();
+            assert!(!copy.contains(lines.next().unwrap()));
+            assert!(copy.contains(lines.next().unwrap()));
+        }
+
+        m.stop();
+        n.report(ban("N", 1, 20, "BAN", "player-2"));
+        assert!(o.sees("N-1") && b.sees("N-1"));
+        assert!(wait_for(|| o.info().message.contains("Backup Master B")));
+        b.report(ban("B", 1, 30, "BAN", "player-3"));
+        assert!(o.sees("B-1") && n.sees("B-1"));
+        // It passes changes on, but it does not change the list, and nobody was promoted.
+        b.command(Command::Add("X".into()));
         thread::sleep(Duration::from_millis(500));
-        assert!(!inbox(&other_dir).contains("player-x"));
+        assert!(Allowed::load(&b.dir).codes.is_empty());
+        assert_eq!(b.info().role, "backup");
 
-        // The master returns on the same address. Everyone gets the ban.
-        let (m2_stop, m2_handle, _) = start_master(&master_dir, &addr.to_string());
-        assert!(wait_for(|| inbox(&other_dir).contains("player-x")), "other: {}", inbox(&other_dir));
-        assert!(wait_for(|| inbox(&master_dir).contains("player-x")));
-
-        for stop in [&m2_stop, &n_stop, &o_stop] {
-            stop.store(true, Ordering::Relaxed);
+        // A server that starts now finds the Backup Master too.
+        m.start();
+        assert!(m.sees("N-1") && m.sees("B-1"));
+        for s in [&n, &o] {
+            assert!(wait_for(|| s.info().state == "connected" && !s.info().message.contains("Backup")));
         }
-        m2_handle.join().unwrap().unwrap();
-        n_handle.join().unwrap().unwrap();
-        o_handle.join().unwrap().unwrap();
-        for dir in [master_dir, member_dir, other_dir] {
-            fs::remove_dir_all(dir).unwrap();
-        }
+        m.report(ban("M", 2, 40, "UNBAN", "player-2"));
+        assert!(n.sees("M-2") && o.sees("M-2") && b.sees("M-2"));
     }
 
     #[test]
-    fn a_master_restored_from_an_old_backup_still_reaches_everyone() {
-        let master_dir = temp_folder("old-master");
-        let member_dir = temp_folder("old-member");
+    fn an_old_master_that_returns_after_a_promotion_becomes_a_member() {
+        let mut m = master("promote");
+        let mut b = member("promote", "B", &m);
+        let n = member("promote", "N", &m);
+        choose_backup(&m, &b, &[&n]);
+        m.stop();
+        // The old master has a ban that nobody else received.
+        write_outbox(&m.dir, &[ban("M", 1, 10, "BAN", "player-1")]);
+        b.command(Command::Promote);
+        assert!(wait_for(|| b.info().role == "master"));
+        assert!(b.info().message.contains("M does not know"));
+        assert!(wait_for(|| n.info().master == "B" && n.info().state == "connected"), "{:?}", n.info());
+        n.report(ban("N", 1, 20, "BAN", "player-2"));
+        assert!(b.sees("N-1"));
 
-        write_outbox(&master_dir, &[ban("M", 1, 10, "BAN", "player-1"), ban("M", 2, 20, "BAN", "player-2")]);
-        let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
-        let (n_stop, n_handle) = join_member(&master_dir, &member_dir, "N", addr);
-        assert!(wait_for(|| inbox(&member_dir).contains("player-2")));
+        // It returns with its old settings and finds the higher number.
+        m.start();
+        assert!(wait_for(|| m.info().role == "member" && m.info().state == "connected"), "{:?}", m.info());
+        assert!(m.sees("N-1") && b.sees("M-1") && n.sees("M-1"));
+        assert!(wait_for(|| !b.info().message.contains("does not know")));
 
-        // The master goes down and its ledger is put back to an older copy with one change fewer.
-        m_stop.store(true, Ordering::Relaxed);
-        m_handle.join().unwrap().unwrap();
-        let ledger_path = master_dir.join("Share").join("ledger.txt");
-        let first_line = fs::read_to_string(&ledger_path).unwrap().lines().next().unwrap().to_string();
-        fs::write(&ledger_path, format!("{first_line}\n")).unwrap();
+        // The roles stay after a restart, and the new master runs the list.
+        m.stop();
+        b.stop();
+        b.start();
+        m.start();
+        assert!(wait_for(|| m.info().role == "member" && m.info().state == "connected"));
+        assert_eq!(b.info().role, "master");
+        b.command(Command::Add("X".into()));
+        assert!(wait_for(|| Allowed::load(&b.dir).codes.len() == 1));
 
-        // A new change is made on the master. It takes the place the member already has.
-        write_outbox(&master_dir, &[ban("M", 2, 20, "BAN", "player-2"), ban("M", 3, 30, "BAN", "player-3")]);
-        let (m2_stop, m2_handle, _) = start_master(&master_dir, &addr.to_string());
-        assert!(wait_for(|| inbox(&member_dir).contains("player-3")), "member: {}", inbox(&member_dir));
-
-        m2_stop.store(true, Ordering::Relaxed);
-        n_stop.store(true, Ordering::Relaxed);
-        m2_handle.join().unwrap().unwrap();
-        n_handle.join().unwrap().unwrap();
-        fs::remove_dir_all(master_dir).unwrap();
-        fs::remove_dir_all(member_dir).unwrap();
+        // The old master can become the Backup Master, and the master again.
+        b.command(Command::Backup("M".into(), m.addr.clone()));
+        assert!(wait_for(|| m.info().role == "backup" && Allowed::load(&m.dir).servers.len() == 2));
+        m.command(Command::Promote);
+        assert!(wait_for(|| m.info().role == "master" && b.info().role == "member"), "{:?}", b.info());
+        assert!(wait_for(|| n.info().master == "M" && n.info().state == "connected"), "{:?}", n.info());
     }
 
     #[test]
-    fn a_restored_master_gets_changes_pesticide_has_already_deleted() {
-        let master_dir = temp_folder("gone-master");
-        let member_dir = temp_folder("gone-member");
-        let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
-        let (n_stop, n_handle) = join_member(&master_dir, &member_dir, "N", addr);
-        write_outbox(&member_dir, &[ban("N", 1, 10, "BAN", "player-1"), ban("N", 2, 20, "BAN", "player-2")]);
-        assert!(wait_for(|| inbox(&member_dir).contains("Received; 2\n")));
-
-        // Pesticide deletes what is confirmed. Then everything goes down, and the master loses both.
-        write_outbox(&member_dir, &[]);
-        for stop in [&m_stop, &n_stop] {
-            stop.store(true, Ordering::Relaxed);
+    fn a_promotion_while_the_master_runs_leaves_one_master() {
+        let m = master("live");
+        let b = member("live", "B", &m);
+        let n = member("live", "N", &m);
+        // Only the Backup Master can be promoted.
+        n.command(Command::Promote);
+        choose_backup(&m, &b, &[&n]);
+        b.command(Command::Promote);
+        for s in [&m, &n] {
+            assert!(wait_for(|| s.info().role == "member" && s.info().master == "B" && s.info().state == "connected"),
+                "{:?}", s.info());
         }
-        m_handle.join().unwrap().unwrap();
-        n_handle.join().unwrap().unwrap();
-        fs::remove_file(master_dir.join("Share").join("ledger.txt")).unwrap();
-        fs::remove_file(master_dir.join(INBOX)).unwrap();
+        assert_eq!(b.info().role, "master");
+        m.report(ban("M", 1, 10, "BAN", "player-1"));
+        assert!(n.sees("M-1"));
+    }
 
-        let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
-        let (n_stop, n_handle) = start(Config {
-            folder: member_dir.clone(),
-            server_id: "N".into(),
-            role: Role::Member { master: addr.to_string() },
-            join_code: String::new(),
-        });
+    #[test]
+    fn a_plain_member_cannot_name_itself_the_master() {
+        let m = master("forge");
+        let mut n = member("forge", "N", &m);
+        n.stop();
+        let me = Identity::load_or_create(&n.dir).unwrap();
+        let mut forged = Group::new("N", &me.public);
+        forged.term = 9;
+        let key = Saved::load(&n.dir).group.unwrap().master.key;
+        let mut conn = SecureConn::dial(&m.addr, &me, &key).unwrap();
+        conn.send(&format!("GROUP\t{}", forged.to_line())).unwrap();
+        conn.send("READY").unwrap();
+        let answer = conn.wait().unwrap();
+        // The master overrules it with a higher number.
+        assert!(answer.starts_with("GROUP\t10\t0\t0\tM\t"), "{answer}");
+        assert_eq!(m.info().role, "master");
+    }
+
+    /// B and C are both promoted while the master is offline: B was the Backup Master before C.
+    fn twins(test: &str, first: usize) {
+        let mut m = master(test);
+        let mut b = member(test, "B", &m);
+        let c = member(test, "C", &m);
+        let n = member(test, "N", &m);
+        choose_backup(&m, &b, &[&c, &n]);
+        b.stop();
+        choose_backup(&m, &c, &[&n]);
+        m.stop();
+        b.start();
+        assert!(wait_for(|| b.info().role == "backup"));
+        for s in [&b, &c] {
+            s.command(Command::Promote);
+            assert!(wait_for(|| s.info().role == "master"));
+        }
+        // Only one of them reaches the returning master first.
+        let mut two = [b, c];
+        two[1 - first].stop();
+        m.start();
         assert!(wait_for(|| {
-            let text = inbox(&master_dir);
-            text.contains("Ban; N-1;") && text.contains("Ban; N-2;")
+            m.info().master == two[first].info().master && two[first].info().state != "starting"
         }));
-
-        m_stop.store(true, Ordering::Relaxed);
-        n_stop.store(true, Ordering::Relaxed);
-        m_handle.join().unwrap().unwrap();
-        n_handle.join().unwrap().unwrap();
-        fs::remove_dir_all(master_dir).unwrap();
-        fs::remove_dir_all(member_dir).unwrap();
-    }
-
-    #[test]
-    fn a_change_that_cannot_be_saved_is_not_accepted() {
-        let dir = temp_folder("nosave");
-        // A folder in place of the file cannot be written to.
-        let mut ledger = Ledger { file: Some(dir.clone()), ..Ledger::default() };
-        assert!(ledger.add(ban("A", 1, 5, "BAN", "p")).is_err());
-        assert_eq!(ledger.highest_number_from("A"), 0);
-        ledger.file = Some(dir.join("ledger.txt"));
-        assert_eq!(ledger.add(ban("A", 1, 5, "BAN", "p")).unwrap(), Some(1));
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_wrong_code_is_refused_and_five_wrong_codes_slow_a_guesser() {
-        let master_dir = temp_folder("guess-master");
-        let member_dir = temp_folder("guess-member");
-        let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
-        commands::send(&master_dir, &Command::Add("N".into())).unwrap();
-        assert!(wait_for(|| !Allowed::load(&master_dir).codes.is_empty()));
-        let real = Allowed::load(&master_dir).codes[0].code.clone();
-
-        let at = addr.to_string();
-        for _ in 0..5 {
-            let err = join(&at, "N", "AAAA-AAAA").unwrap_err();
-            assert!(err.to_string().contains("not accepted"), "{err}");
-        }
-        // Even the right code is refused during the wait.
-        let err = join(&at, "N", &real).unwrap_err();
-        assert!(err.to_string().contains("Too many"), "{err}");
-        // And a code for another name never works.
-        assert!(Allowed::load(&master_dir).servers.is_empty());
-        m_stop.store(true, Ordering::Relaxed);
-        m_handle.join().unwrap().unwrap();
-        fs::remove_dir_all(master_dir).unwrap();
-        fs::remove_dir_all(member_dir).unwrap();
-    }
-
-    #[test]
-    fn a_ban_on_one_server_reaches_the_other_and_back() {
-        let master_dir = temp_folder("master");
-        let member_dir = temp_folder("member");
-        let stop = Arc::new(AtomicBool::new(false));
-
-        // The master and the member each have a ban waiting in their outbox.
-        write_outbox(&master_dir, &[ban("M", 1, 100, "BAN", "player-a")]);
-        write_outbox(&member_dir, &[ban("N", 1, 200, "BAN", "player-b")]);
-
-        let (tx, rx) = mpsc::channel();
-        let master_config = Config {
-            folder: master_dir.clone(),
-            server_id: "M".into(),
-            role: Role::Master { listen: "127.0.0.1:0".into() },
-            join_code: String::new(),
+        two[1 - first].start();
+        let all = [&m, &two[0], &two[1], &n];
+        let is_settled = || {
+            let one = all.iter().filter(|s| s.info().role == "master").count() == 1;
+            let name = m.info().master;
+            let working = |s: &&Server| s.info().role == "master" || s.info().state == "connected";
+            one && all.iter().all(|s| s.info().master == name) && all.iter().all(working)
         };
-        let master_stop = Arc::clone(&stop);
-        let master = thread::spawn(move || run(master_config, master_stop, Some(tx)));
-        let addr = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(wait_for(is_settled), "{:#?}", all.map(|s| s.info()));
+        n.report(ban("N", 1, 10, "BAN", "player-1"));
+        assert!(m.sees("N-1") && two[0].sees("N-1") && two[1].sees("N-1"));
+    }
 
-        // The master creates a one-time code for N, the way Arsenal asks for it.
-        commands::send(&master_dir, &Command::Add("N".into())).unwrap();
-        assert!(wait_for(|| !Allowed::load(&master_dir).codes.is_empty()));
-        let code = Allowed::load(&master_dir).codes[0].code.clone();
+    #[test]
+    fn two_promotions_apart_end_with_one_master_when_the_earlier_choice_is_first() {
+        twins("twins-b", 0);
+    }
 
-        let member_config = Config {
-            folder: member_dir.clone(),
-            server_id: "N".into(),
-            role: Role::Member { master: addr.to_string() },
-            join_code: code.clone(),
-        };
-        let member_stop = Arc::new(AtomicBool::new(false));
-        let member_stop_run = Arc::clone(&member_stop);
-        let member = thread::spawn(move || run(member_config, member_stop_run, None));
+    #[test]
+    fn two_promotions_apart_end_with_one_master_when_the_later_choice_is_first() {
+        twins("twins-c", 1);
+    }
 
-        assert!(
-            wait_for(|| inbox(&member_dir).contains("player-a")),
-            "member inbox: {}",
-            inbox(&member_dir)
-        );
-        assert!(
-            wait_for(|| inbox(&master_dir).contains("player-b")),
-            "master inbox: {}",
-            inbox(&master_dir)
-        );
-        // The master confirms the member's change, so Pesticide can drop it from its outbox.
-        assert!(wait_for(|| inbox(&member_dir).contains("Received; 1\n")));
-        // A change never comes back to the server it came from.
-        assert!(!inbox(&member_dir).contains("player-b"));
-        assert!(!inbox(&master_dir).contains("player-a"));
-
-        // A later un-ban from the member replaces the master's view of that ban.
-        let unban = ban("N", 2, 300, "UNBAN", "player-b");
-        write_outbox(&member_dir, &[ban("N", 1, 200, "BAN", "player-b"), unban.clone()]);
-        assert!(wait_for(|| {
-            let text = inbox(&master_dir);
-            text.contains("Un-ban; N-2;") && !text.contains("\nBan; ")
-        }));
-
-        // The code worked once: the server is on the list, online, and the code is gone.
-        let list = Allowed::load(&master_dir);
-        assert_eq!(list.servers.len(), 1);
-        assert!(list.codes.is_empty());
-        assert!(member_dir.join("Share").join("member.key").is_file());
-
-        // Removing the server on the master cuts it off and deletes its key.
-        commands::send(&master_dir, &Command::Remove("N".into())).unwrap();
-        assert!(wait_for(|| !member_dir.join("Share").join("member.key").exists()));
-        assert!(wait_for(|| {
-            StatusInfo::read(&member_dir).is_some_and(|i| i.state == "denied" || i.state == "disconnected" || i.state == "needs code" || i.state == "joining")
-        }));
-        assert!(Allowed::load(&master_dir).servers.is_empty());
-
-        stop.store(true, Ordering::Relaxed);
-        member_stop.store(true, Ordering::Relaxed);
-        assert!(master.join().unwrap().is_ok());
-        assert!(member.join().unwrap().is_ok());
-        fs::remove_dir_all(master_dir).unwrap();
-        fs::remove_dir_all(member_dir).unwrap();
+    #[test]
+    fn an_old_master_learns_about_two_promotions_in_a_row() {
+        let mut m = master("chain");
+        let b = member("chain", "B", &m);
+        let c = member("chain", "C", &m);
+        choose_backup(&m, &b, &[&c]);
+        m.stop();
+        b.command(Command::Promote);
+        assert!(wait_for(|| c.info().master == "B" && c.info().state == "connected"));
+        // B hands over to C before the first master is back.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        b.command(Command::Backup("C".into(), format!("127.0.0.1:{port}")));
+        assert!(wait_for(|| c.info().role == "backup" && Allowed::load(&c.dir).servers.len() == 2));
+        c.command(Command::Promote);
+        assert!(wait_for(|| b.info().master == "C" && b.info().state == "connected"), "{:?}", b.info());
+        m.start();
+        assert!(wait_for(|| m.info().master == "C" && m.info().state == "connected"), "{:?}", m.info());
     }
 }

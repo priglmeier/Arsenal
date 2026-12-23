@@ -118,18 +118,24 @@ fn part(text: &str) -> String {
 }
 
 /// Writes the inbox through a temporary file and a rename, so Pesticide never reads half a file.
-/// On Windows a rename fails while the file is open, so it tries again a few times.
 /// The `Version` line is the time in milliseconds, so it is different every time.
 pub fn write_inbox(folder: &Path, text: &str) -> io::Result<()> {
     let version = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let target = folder.join(INBOX);
-    let temp = folder.join(format!("{INBOX}.tmp"));
-    fs::write(&temp, format!("Version; {version}\n{text}"))?;
+    replace_file(&folder.join(INBOX), &format!("Version; {version}\n{text}"))
+}
+
+/// Replaces a whole file through a temporary file and a rename.
+/// On Windows a rename fails while the file is open, so it tries again a few times.
+pub fn replace_file(target: &Path, text: &str) -> io::Result<()> {
+    let mut temp = target.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    fs::write(&temp, text)?;
     let mut last_error = None;
     for _ in 0..10 {
-        match fs::rename(&temp, &target) {
+        match fs::rename(&temp, target) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 last_error = Some(err);
@@ -141,9 +147,9 @@ pub fn write_inbox(folder: &Path, text: &str) -> io::Result<()> {
     Err(last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "rename failed")))
 }
 
-/// Adds one line to a file and waits until it is on the disk. After an error the file is as it
+/// Adds one line to a file. With `sync` it waits until the line is on the disk. After an error the file is as it
 /// was before. A last line that was cut off by a crash is ended first.
-pub fn append_line(path: &Path, line: &str) -> io::Result<()> {
+pub fn append_line(path: &Path, line: &str, sync: bool) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -163,7 +169,9 @@ pub fn append_line(path: &Path, line: &str) -> io::Result<()> {
     text.push_str(line);
     text.push('\n');
     file.seek(SeekFrom::End(0))?;
-    let result = file.write_all(text.as_bytes()).and_then(|()| file.sync_data());
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| if sync { file.sync_data() } else { Ok(()) });
     if result.is_err() {
         let _ = file.set_len(length);
     }
@@ -280,10 +288,10 @@ mod tests {
     fn a_line_cut_off_by_a_crash_does_not_damage_the_next_one() {
         let dir = temp_folder("append");
         let path = dir.join("log.txt");
-        append_line(&path, "one").unwrap();
+        append_line(&path, "one", true).unwrap();
         fs::write(&path, "one\ntw").unwrap();
-        append_line(&path, "three").unwrap();
-        append_line(&path, "four").unwrap();
+        append_line(&path, "three", true).unwrap();
+        append_line(&path, "four", true).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntw\nthree\nfour\n");
         fs::remove_dir_all(dir).unwrap();
     }

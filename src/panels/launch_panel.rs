@@ -289,6 +289,7 @@ fn param_row(ui: &mut Ui, spec: &ParamSpec, opts: &mut LaunchOptions) {
                 ComboBox::from_id_source(spec.flag)
                     .selected_text(st.value.clone())
                     .show_ui(ui, |ui| {
+                        crate::theme::use_highlight(ui);
                         for choice in choices {
                             ui.selectable_value(&mut st.value, choice.to_string(), *choice);
                         }

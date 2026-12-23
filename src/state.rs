@@ -109,6 +109,7 @@ pub struct UiState {
     pub mission_header_error: Option<String>,
 
     pub show_passwords: bool,
+    pub show_settings: bool,
     pub show_about: bool,
     pub show_license: bool,
 

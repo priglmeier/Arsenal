@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use arsenal_share::service::{run, Config, Role};
+use arsenal_share::service::{run, Config, Role, Timing};
 
 const HELP: &str = "\
 Arsenal Share - moves Pesticide changes between Arma Reforger servers.
@@ -24,7 +24,8 @@ Options:
   -h, --help               Show this help
   -V, --version            Show the version
 
-The traffic is not encrypted yet. Use it only on a trusted network.
+All traffic between servers is encrypted.
+After Promote To Master, the group's own record decides the role, not --role.
 To stop the service, create a file named stop in the Share folder inside the Pesticide folder.
 ";
 
@@ -97,5 +98,6 @@ fn parse(args: Vec<String>) -> Result<Option<Config>, String> {
         server_id,
         role,
         join_code: code.unwrap_or_default(),
+        timing: Timing::default(),
     }))
 }

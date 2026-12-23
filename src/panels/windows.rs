@@ -5,6 +5,7 @@ use egui::{Align2, Context, Grid, ScrollArea, TextEdit, Window};
 use serde_json::{Map, Value};
 
 use crate::config::validate::{is_mod_id, looks_like_scenario_id};
+use crate::settings::{Highlight, ThemeChoice};
 use crate::state::AppState;
 use crate::theme::ok_color;
 use crate::workshop;
@@ -15,9 +16,83 @@ pub fn show_all(state: &mut AppState, ctx: &Context) {
     mod_editor(state, ctx);
     scenarios(state, ctx);
     mission_header(state, ctx);
+    settings(state, ctx);
     about(state, ctx);
     license(state, ctx);
 }
+
+// ----- settings -----
+
+fn settings(state: &mut AppState, ctx: &Context) {
+    if !state.ui.show_settings {
+        return;
+    }
+    let mut open = true;
+    let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let mut changed = false;
+    Window::new("Settings")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            crate::theme::use_highlight(ui);
+            let s = &mut state.settings;
+            Grid::new("settings_grid").num_columns(2).spacing([12.0, 12.0]).show(ui, |ui| {
+                ui.label("Theme");
+                ui.horizontal(|ui| {
+                    for (choice, name) in [(ThemeChoice::Dark, "Dark"), (ThemeChoice::System, "System")] {
+                        changed |= ui.selectable_value(&mut s.theme, choice, name).changed();
+                    }
+                });
+                ui.end_row();
+
+                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.add(egui::Label::new("Highlight").wrap(false));
+                });
+                ui.vertical(|ui| {
+                    for choice in Highlight::ALL {
+                        ui.horizontal(|ui| {
+                            let mut rgb = choice.rgb(s.highlight_custom);
+                            let picked = if choice == Highlight::Custom {
+                                // The swatch opens the color picker.
+                                ui.spacing_mut().interact_size = egui::vec2(SWATCH, SWATCH);
+                                let swatch = ui.color_edit_button_srgb(&mut rgb);
+                                if swatch.changed() {
+                                    s.highlight_custom = rgb;
+                                }
+                                swatch.changed()
+                            } else {
+                                let (rect, swatch) = ui
+                                    .allocate_exact_size(egui::vec2(SWATCH, SWATCH), egui::Sense::click());
+                                let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                let edge = ui.visuals().widgets.inactive.fg_stroke;
+                                ui.painter().rect(rect, 2.0, color, edge);
+                                swatch.clicked()
+                            };
+                            let named = ui.selectable_label(s.highlight == choice, choice.name());
+                            if picked || named.clicked() {
+                                s.highlight = choice;
+                                changed = true;
+                            }
+                        });
+                    }
+                });
+                ui.end_row();
+            });
+            ui.add_space(12.0);
+            close |= ui.button("Close").clicked();
+        });
+    if changed {
+        state.persist_settings();
+    }
+    if close || !open {
+        state.ui.show_settings = false;
+    }
+}
+
+/// The size of a color swatch, as in the Graphica apps.
+const SWATCH: f32 = 18.0;
 
 // ----- unsaved changes -----
 
@@ -255,6 +330,7 @@ fn scenarios(state: &mut AppState, ctx: &Context) {
                 .max_height(280.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    crate::theme::use_highlight(ui);
                     for id in &list {
                         let selected = state.ui.scenario_selected.as_deref() == Some(id.as_str());
                         let response = ui.selectable_label(selected, id.as_str());

@@ -1,4 +1,4 @@
-//! Random bytes from the operating system, for join codes and server keys.
+//! Random bytes from the operating system, for join codes.
 
 use std::io;
 
@@ -40,18 +40,13 @@ pub fn bytes(count: usize) -> io::Result<Vec<u8>> {
     }
 }
 
-/// A secret key: 32 random bytes as 64 hex characters.
-pub fn token() -> io::Result<String> {
-    Ok(bytes(32)?.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// A join code such as `K7QM-4XNP`. Letters and digits that look alike are left out.
+/// A join code such as `K7QM-4XNP-R2TB`. Letters and digits that look alike are left out.
 pub fn join_code() -> io::Result<String> {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let raw = bytes(8)?;
-    let mut code = String::with_capacity(9);
+    let raw = bytes(12)?;
+    let mut code = String::with_capacity(14);
     for (i, b) in raw.iter().enumerate() {
-        if i == 4 {
+        if i > 0 && i % 4 == 0 {
             code.push('-');
         }
         code.push(ALPHABET[(*b & 31) as usize] as char);
@@ -64,13 +59,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokens_and_codes_have_the_right_shape_and_differ() {
-        let a = token().unwrap();
-        let b = token().unwrap();
-        assert_eq!(a.len(), 64);
-        assert_ne!(a, b);
+    fn codes_have_the_right_shape_and_differ() {
         let code = join_code().unwrap();
-        assert_eq!(code.len(), 9);
-        assert_eq!(code.as_bytes()[4], b'-');
+        assert_eq!(code.len(), 14);
+        assert_eq!((code.as_bytes()[4], code.as_bytes()[9]), (b'-', b'-'));
+        assert_ne!(code, join_code().unwrap());
     }
 }

@@ -5,8 +5,17 @@ edition = "2021"
 description = "Arsenal Share - moves Pesticide changes between Arma Reforger servers"
 license = "MIT"
 
-# Standard library only, so it builds the same way on Windows and Linux.
 [dependencies]
+# Encrypts the traffic between servers (Noise protocol). Only its Rust-only parts are used, so it
+# builds the same way on Windows and Linux.
+snow = { version = "0.10.3", default-features = false, features = [
+    "std",
+    "default-resolver",
+    "use-curve25519",
+    "use-chacha20poly1305",
+    "use-blake2",
+    "use-getrandom",
+] }
 
 [profile.release]
 opt-level = 3

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use arsenal_share::allowed::{self, Allowed};
 use arsenal_share::commands::{self, Command as ShareCommand};
+use arsenal_share::group::port_of;
 use arsenal_share::status::{self, StatusInfo};
 
 use crate::settings::{ShareRole, ShareSettings};
@@ -87,6 +88,32 @@ impl ShareControl {
     /// Takes a server off the list, or cancels its waiting join code.
     pub fn remove_server(&mut self, folder: &Path, name: &str) -> Result<()> {
         commands::send(folder, &ShareCommand::Remove(name.to_string()))
+            .context("Could not send the request to the service")?;
+        self.last_poll = None;
+        Ok(())
+    }
+
+    /// Chooses the Backup Master and the address the other servers reach it at.
+    pub fn set_backup(&mut self, folder: &Path, name: &str, address: &str) -> Result<()> {
+        if port_of(address).is_none() {
+            bail!("Enter an address with a port, such as 192.168.1.11:7420");
+        }
+        commands::send(folder, &ShareCommand::Backup(name.to_string(), address.trim().to_string()))
+            .context("Could not send the request to the service")?;
+        self.last_poll = None;
+        Ok(())
+    }
+
+    pub fn clear_backup(&mut self, folder: &Path) -> Result<()> {
+        commands::send(folder, &ShareCommand::NoBackup)
+            .context("Could not send the request to the service")?;
+        self.last_poll = None;
+        Ok(())
+    }
+
+    /// Turns this Backup Master into the master.
+    pub fn promote(&mut self, folder: &Path) -> Result<()> {
+        commands::send(folder, &ShareCommand::Promote)
             .context("Could not send the request to the service")?;
         self.last_poll = None;
         Ok(())
@@ -204,7 +231,7 @@ mod tests {
             role,
             listen: "0.0.0.0:7420".into(),
             master: "192.168.1.10:7420".into(),
-            code: "K7QM-4XNP".into(),
+            code: "K7QM-4XNP-R2TB".into(),
         }
     }
 
@@ -248,7 +275,7 @@ mod tests {
         assert!(!master.contains(&"--master".to_string()));
         let member = service_args(&settings(ShareRole::Member), folder).unwrap();
         assert!(member.windows(2).any(|w| w == ["--master", "192.168.1.10:7420"]));
-        assert!(member.windows(2).any(|w| w == ["--code", "K7QM-4XNP"]));
+        assert!(member.windows(2).any(|w| w == ["--code", "K7QM-4XNP-R2TB"]));
         assert!(!master.contains(&"--code".to_string()));
         assert!(!member.contains(&"--listen".to_string()));
     }

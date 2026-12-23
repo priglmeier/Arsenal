@@ -1,7 +1,7 @@
 //! The service's status file, which Arsenal reads to show what the service is doing.
 //!
 //! `Share/service.status` holds `key=value` lines: `state`, `role`, `server`, `pid`,
-//! `updated` (seconds since 1970), and `message`. A copy that was updated in the last
+//! `updated` (seconds since 1970), `message`, `master`, `backup`, and `backup_address`. A copy that was updated in the last
 //! few seconds means a service is running.
 
 use std::fs;
@@ -23,27 +23,26 @@ pub fn now_seconds() -> u64 {
 
 pub struct Status {
     dir: PathBuf,
-    role: String,
-    server: String,
 }
 
 impl Status {
-    pub fn new(folder: &Path, role: &str, server: &str) -> Self {
-        Self {
-            dir: share_dir(folder),
-            role: role.to_string(),
-            server: server.to_string(),
-        }
+    pub fn new(folder: &Path) -> Self {
+        Self { dir: share_dir(folder) }
     }
 
-    pub fn write(&self, state: &str, message: &str) {
+    /// Writes the status. The process and the time are filled in here.
+    pub fn write(&self, info: &StatusInfo) {
         let text = format!(
-            "state={state}\nrole={}\nserver={}\npid={}\nupdated={}\nmessage={}\n",
-            self.role,
-            self.server,
+            "state={}\nrole={}\nserver={}\npid={}\nupdated={}\nmessage={}\nmaster={}\nbackup={}\nbackup_address={}\n",
+            info.state,
+            info.role,
+            info.server,
             std::process::id(),
             now_seconds(),
-            message.replace(['\n', '\r'], " ")
+            info.message.replace(['\n', '\r'], " "),
+            info.master,
+            info.backup,
+            info.backup_address,
         );
         let _ = fs::write(self.dir.join(STATUS_FILE), text);
     }
@@ -64,11 +63,16 @@ impl Status {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusInfo {
     pub state: String,
+    /// `master`, `backup`, or `member`: what it is now, which can differ from the settings.
     pub role: String,
     pub server: String,
     pub pid: u32,
     pub updated: u64,
     pub message: String,
+    /// The names of the group's master and Backup Master. Empty when there is none.
+    pub master: String,
+    pub backup: String,
+    pub backup_address: String,
 }
 
 impl StatusInfo {
@@ -87,6 +91,9 @@ impl StatusInfo {
                 "pid" => info.pid = value.parse().unwrap_or(0),
                 "updated" => info.updated = value.parse().unwrap_or(0),
                 "message" => info.message = value.to_string(),
+                "master" => info.master = value.to_string(),
+                "backup" => info.backup = value.to_string(),
+                "backup_address" => info.backup_address = value.to_string(),
                 _ => {}
             }
         }

@@ -14,7 +14,7 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     state.share.poll(folder.as_deref());
 
     let mut changed = false;
-    ui.heading("This Server");
+    ui.strong("This Server");
     Grid::new("pesticide_this_server")
         .num_columns(2)
         .spacing([12.0, 6.0])
@@ -60,6 +60,7 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
                     ShareRole::Member => "Member",
                 })
                 .show_ui(ui, |ui| {
+                    crate::theme::use_highlight(ui);
                     changed |= ui.selectable_value(&mut s.role, ShareRole::Master, "Master").changed();
                     changed |= ui.selectable_value(&mut s.role, ShareRole::Member, "Member").changed();
                 });
@@ -86,8 +87,8 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
                     changed |= ui
                         .add(
                             TextEdit::singleline(&mut s.code)
-                                .hint_text("K7QM-4XNP")
-                                .desired_width(120.0),
+                                .hint_text("K7QM-4XNP-R2TB")
+                                .desired_width(160.0),
                         )
                         .changed();
                 }
@@ -99,11 +100,11 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     }
 
     ui.add_space(10.0);
-    ui.heading("Service");
+    ui.strong("Service");
     let running = state.share.is_running();
     let (text, color) = match &state.share.info {
         Some(info) => (
-            format!("{} ({})", describe(&info.state), info.role),
+            format!("{} ({})", describe(&info.state), role_name(&info.role)),
             crate::theme::ok_color(ui.visuals().dark_mode),
         ),
         None => ("Not Running".to_string(), ui.visuals().weak_text_color()),
@@ -115,6 +116,12 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     if let Some(info) = &state.share.info {
         if !info.message.is_empty() {
             ui.label(RichText::new(&info.message).weak());
+        }
+        if !info.master.is_empty() {
+            ui.label(format!("Master: {}", info.master));
+        }
+        if !info.backup.is_empty() {
+            ui.label(format!("Backup Master: {} ({})", info.backup, info.backup_address));
         }
     }
 
@@ -138,24 +145,73 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
         }
     });
 
-    if state.settings.share.role == ShareRole::Master {
+    // After a promotion the role of the running service counts, not the one in the settings.
+    let role = state.share.info.as_ref().map(|info| info.role.clone());
+    if role.as_deref() == Some("backup") {
+        ui.add_space(6.0);
+        promote(state, ui, folder.as_deref());
+    }
+    let is_master = match role.as_deref() {
+        Some(role) => role == "master",
+        None => state.settings.share.role == ShareRole::Master,
+    };
+    if is_master {
         ui.add_space(10.0);
         allowed_servers(state, ui, folder.as_deref(), running);
     }
 }
 
-/// The master's list of allowed servers, with Add Server and Remove.
+/// Promote To Master, with a second click to confirm it.
+fn promote(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>) {
+    let id = egui::Id::new("pesticide_promote");
+    let mut asked: bool = ui.data_mut(|d| d.get_temp(id).unwrap_or(false));
+    ui.horizontal(|ui| {
+        if !asked {
+            asked = ui.button("Promote To Master").clicked();
+            return;
+        }
+        if ui.button("Confirm Promote To Master").clicked() {
+            asked = false;
+            if let Some(dir) = folder {
+                match state.share.promote(dir) {
+                    Ok(()) => state.set_status("Promotion requested", false),
+                    Err(err) => state.set_status(format!("{err:#}"), true),
+                }
+            }
+        }
+        if ui.button("Cancel").clicked() {
+            asked = false;
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, asked));
+}
+
+/// The address to suggest for a Backup Master: where it connects from, with the usual port.
+fn suggested_address(address: &str) -> String {
+    match address {
+        "" => String::new(),
+        a if a.contains(':') => format!("[{a}]:7420"),
+        a => format!("{a}:7420"),
+    }
+}
+
+/// The master's list of allowed servers, with Add Server, Remove, and the Backup Master.
 fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, running: bool) {
-    ui.heading("Allowed Servers");
+    ui.strong("Allowed Servers");
     let now = arsenal_share::status::now_seconds();
     let mut remove: Option<String> = None;
+    let backup = state.share.info.as_ref().map(|i| i.backup.clone()).unwrap_or_default();
+    // The server that is about to become the Backup Master, and its address.
+    let choice_id = egui::Id::new("pesticide_backup_choice");
+    let mut choice: Option<(String, String)> = ui.data_mut(|d| d.get_temp(choice_id));
+    let mut clear_backup = false;
 
     Grid::new("pesticide_allowed")
-        .num_columns(4)
+        .num_columns(5)
         .spacing([16.0, 4.0])
         .striped(true)
         .show(ui, |ui| {
-            for head in ["Server", "Status", "Last Seen", ""] {
+            for head in ["Server", "Status", "Last Seen", "", ""] {
                 ui.label(RichText::new(head).strong());
             }
             ui.end_row();
@@ -169,8 +225,21 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
                     ui.weak("Offline");
                 }
                 ui.label(ago(now, server.last_seen));
-                if ui.small_button("Remove").clicked() {
+                if ui.button("Remove").clicked() {
                     remove = Some(server.name.clone());
+                }
+                if server.name == backup {
+                    ui.horizontal(|ui| {
+                        ui.label("Backup Master");
+                        if ui.button("Clear").clicked() {
+                            clear_backup = true;
+                        }
+                    });
+                } else if ui
+                    .add_enabled(running, egui::Button::new("Set As Backup Master"))
+                    .clicked()
+                {
+                    choice = Some((server.name.clone(), suggested_address(&server.address)));
                 }
                 ui.end_row();
             }
@@ -179,12 +248,47 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
                 ui.label(&code.name);
                 ui.label(RichText::new(&code.code).monospace().strong());
                 ui.weak(format!("{}:{:02} left", left / 60, left % 60));
-                if ui.small_button("Cancel").clicked() {
+                if ui.button("Cancel").clicked() {
                     remove = Some(code.name.clone());
                 }
                 ui.end_row();
             }
         });
+
+    let mut close = false;
+    if let Some((server, address)) = &mut choice {
+        ui.horizontal(|ui| {
+            ui.label(format!("Address Of {server}"));
+            ui.add(
+                TextEdit::singleline(address)
+                    .hint_text("192.168.1.11:7420")
+                    .desired_width(200.0),
+            );
+            if ui.add_enabled(running, egui::Button::new("Set")).clicked() {
+                if let Some(dir) = folder {
+                    match state.share.set_backup(dir, server, address) {
+                        Ok(()) => {
+                            close = true;
+                            state.set_status("Backup Master requested", false);
+                        }
+                        Err(err) => state.set_status(format!("{err:#}"), true),
+                    }
+                }
+            }
+            if ui.button("Cancel").clicked() {
+                close = true;
+            }
+        });
+    }
+    if close {
+        choice = None;
+    }
+    ui.data_mut(|d| match choice {
+        Some(choice) => {
+            d.insert_temp(choice_id, choice);
+        }
+        None => d.remove::<(String, String)>(choice_id),
+    });
 
     let id = egui::Id::new("pesticide_new_server");
     let mut name: String = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
@@ -211,6 +315,11 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
     });
     ui.data_mut(|d| d.insert_temp(id, name));
 
+    if let (true, Some(dir)) = (clear_backup, folder) {
+        if let Err(err) = state.share.clear_backup(dir) {
+            state.set_status(format!("{err:#}"), true);
+        }
+    }
     if let (Some(name), Some(dir)) = (remove, folder) {
         if let Err(err) = state.share.remove_server(dir, &name) {
             state.set_status(format!("{err:#}"), true);
@@ -244,5 +353,13 @@ fn describe(state: &str) -> &'static str {
         "needs code" => "Needs A Join Code",
         "disconnected" => "Disconnected",
         _ => "Running",
+    }
+}
+
+fn role_name(role: &str) -> &'static str {
+    match role {
+        "master" => "Master",
+        "backup" => "Backup Master",
+        _ => "Member",
     }
 }

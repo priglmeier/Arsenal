@@ -2,17 +2,20 @@
 //!
 //! The file `Share/servers.txt` has one line per entry, fields separated by tabs:
 //!
-//! - `SERVER  name  key  last-seen`
+//! - `MEMBER  name  key  last-seen  address`
 //! - `CODE  code  expires  name`
 //!
-//! Only the master's service writes it. Arsenal reads it to show the list.
-//! The keys are secrets, so the file stays in the Pesticide folder and is never logged.
+//! The key is the server's public key, which is not a secret. A waiting code is one, so the file is
+//! never logged. `address` is where the server last connected from.
+//!
+//! Only the service writes the file. The Backup Master has a copy, without the codes.
+//! `SERVER` lines are from before the encryption. They are ignored, so those servers join again.
 
 use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::files::share_dir;
+use crate::files::{replace_file, share_dir};
 use crate::random;
 
 pub const SERVERS_FILE: &str = "servers.txt";
@@ -26,6 +29,7 @@ pub struct ServerEntry {
     pub name: String,
     pub key: String,
     pub last_seen: u64,
+    pub address: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,19 +55,11 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// Upper case, with dashes and spaces removed, so `k7qm 4xnp` matches `K7QM-4XNP`.
-fn normalize_code(code: &str) -> String {
+pub fn normalize_code(code: &str) -> String {
     code.chars()
         .filter(|c| !matches!(c, '-' | ' '))
         .map(|c| c.to_ascii_uppercase())
         .collect()
-}
-
-/// Compares two keys without stopping at the first difference.
-fn same_key(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 impl Allowed {
@@ -72,11 +68,12 @@ impl Allowed {
         for line in text.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
-                ["SERVER", name, key, seen] if valid_name(name) => {
+                ["MEMBER", name, key, seen, address] if valid_name(name) => {
                     allowed.servers.push(ServerEntry {
                         name: name.to_string(),
                         key: key.to_string(),
                         last_seen: seen.parse().unwrap_or(0),
+                        address: address.to_string(),
                     })
                 }
                 ["CODE", code, expires, name] if valid_name(name) => {
@@ -95,7 +92,10 @@ impl Allowed {
     pub fn to_text(&self) -> String {
         let mut out = String::from("# Arsenal Share: allowed servers. Secret. Do not share this file.\n");
         for s in &self.servers {
-            out.push_str(&format!("SERVER\t{}\t{}\t{}\n", s.name, s.key, s.last_seen));
+            out.push_str(&format!(
+                "MEMBER\t{}\t{}\t{}\t{}\n",
+                s.name, s.key, s.last_seen, s.address
+            ));
         }
         for c in &self.codes {
             out.push_str(&format!("CODE\t{}\t{}\t{}\n", c.code, c.expires, c.name));
@@ -109,24 +109,8 @@ impl Allowed {
             .unwrap_or_default()
     }
 
-    /// Writes the file through a temporary file and a rename.
     pub fn save(&self, folder: &Path) -> io::Result<()> {
-        let dir = share_dir(folder);
-        let target = dir.join(SERVERS_FILE);
-        let temp = dir.join(format!("{SERVERS_FILE}.tmp"));
-        fs::write(&temp, self.to_text())?;
-        let mut last = None;
-        for _ in 0..10 {
-            match fs::rename(&temp, &target) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    last = Some(err);
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            }
-        }
-        let _ = fs::remove_file(&temp);
-        Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "rename failed")))
+        replace_file(&share_dir(folder).join(SERVERS_FILE), &self.to_text())
     }
 
     /// Adds a one-time code for a server that is about to join. A server already on the
@@ -148,22 +132,29 @@ impl Allowed {
         Ok(code)
     }
 
-    /// Uses a code once. It must match the server's name and must not be expired.
-    /// Returns the server's new key.
-    pub fn redeem(&mut self, code: &str, name: &str, now: u64) -> Option<String> {
-        let wanted = normalize_code(code);
-        let index = self.codes.iter().position(|c| {
-            normalize_code(&c.code) == wanted && c.name == name && c.expires >= now
-        })?;
-        let key = random::token().ok()?;
-        self.codes.remove(index);
-        self.servers.retain(|s| s.name != name);
+    /// The code that waits for this server, in its plain form.
+    pub fn code_for(&self, name: &str, now: u64) -> Option<String> {
+        self.codes
+            .iter()
+            .find(|c| c.name == name && c.expires >= now)
+            .map(|c| normalize_code(&c.code))
+    }
+
+    /// Uses a code once: the server is put on the list with its public key. False when the code
+    /// is not there any more.
+    pub fn redeem(&mut self, code: &str, name: &str, key: &str, now: u64) -> bool {
+        if self.code_for(name, now).as_deref() != Some(normalize_code(code).as_str()) {
+            return false;
+        }
+        self.codes.retain(|c| c.name != name);
+        self.servers.retain(|s| s.name != name && s.key != key);
         self.servers.push(ServerEntry {
             name: name.to_string(),
-            key: key.clone(),
+            key: key.to_string(),
             last_seen: now,
+            address: String::new(),
         });
-        Some(key)
+        true
     }
 
     /// Takes a server off the list, and any code waiting for it. Its key stops working at once.
@@ -174,16 +165,45 @@ impl Allowed {
         before != self.servers.len() + self.codes.len()
     }
 
-    pub fn verify(&self, name: &str, key: &str) -> bool {
-        self.servers
-            .iter()
-            .any(|s| s.name == name && same_key(&s.key, key))
+    pub fn by_key(&self, key: &str) -> Option<&ServerEntry> {
+        self.servers.iter().find(|s| s.key == key)
     }
 
-    pub fn touch(&mut self, name: &str, now: u64) {
-        if let Some(s) = self.servers.iter_mut().find(|s| s.name == name) {
+    pub fn touch(&mut self, key: &str, now: u64, address: &str) {
+        if let Some(s) = self.servers.iter_mut().find(|s| s.key == key) {
             s.last_seen = now;
+            s.address = address.to_string();
         }
+    }
+
+    /// The list for the Backup Master in one line, with the master itself in it.
+    pub fn roster(&self, my_name: &str, my_key: &str) -> String {
+        let mut parts = vec![format!("{my_name},{my_key}")];
+        for s in &self.servers {
+            parts.push(format!("{},{}", s.name, s.key));
+        }
+        parts.join(";")
+    }
+
+    /// Takes over the master's list, without this server itself.
+    pub fn set_roster(&mut self, roster: &str, my_key: &str) {
+        let old = std::mem::take(&mut self.servers);
+        for part in roster.split(';') {
+            let Some((name, key)) = part.split_once(',') else {
+                continue;
+            };
+            if !valid_name(name) || key == my_key {
+                continue;
+            }
+            let known = old.iter().find(|s| s.key == key);
+            self.servers.push(ServerEntry {
+                name: name.to_string(),
+                key: key.to_string(),
+                last_seen: known.map_or(0, |s| s.last_seen),
+                address: known.map_or(String::new(), |s| s.address.clone()),
+            });
+        }
+        self.codes.clear();
     }
 
     /// Drops codes that have expired.
@@ -200,20 +220,19 @@ mod tests {
     fn a_code_works_once_for_the_right_name() {
         let mut a = Allowed::default();
         let code = a.add_code("S2", 1000).unwrap();
-        assert_eq!(a.redeem(&code, "S3", 1001), None);
-        let key = a.redeem(&code.to_lowercase().replace('-', " "), "S2", 1001).unwrap();
-        assert_eq!(key.len(), 64);
-        assert_eq!(a.redeem(&code, "S2", 1002), None);
-        assert!(a.verify("S2", &key));
-        assert!(!a.verify("S2", "wrong"));
-        assert!(!a.verify("S9", &key));
+        assert!(!a.redeem(&code, "S3", "k", 1001));
+        assert!(!a.redeem("AAAA-AAAA-AAAA", "S2", "k", 1001));
+        assert!(a.redeem(&code.to_lowercase().replace('-', " "), "S2", "k", 1001));
+        assert!(!a.redeem(&code, "S2", "k", 1002));
+        assert_eq!(a.by_key("k").unwrap().name, "S2");
+        assert!(a.by_key("other").is_none());
     }
 
     #[test]
     fn a_code_expires_after_ten_minutes() {
         let mut a = Allowed::default();
         let code = a.add_code("S2", 1000).unwrap();
-        assert_eq!(a.redeem(&code, "S2", 1000 + CODE_LIFETIME + 1), None);
+        assert!(!a.redeem(&code, "S2", "k", 1000 + CODE_LIFETIME + 1));
         a.purge(1000 + CODE_LIFETIME + 1);
         assert!(a.codes.is_empty());
     }
@@ -222,9 +241,9 @@ mod tests {
     fn a_removed_server_loses_its_key() {
         let mut a = Allowed::default();
         let code = a.add_code("S2", 0).unwrap();
-        let key = a.redeem(&code, "S2", 1).unwrap();
+        assert!(a.redeem(&code, "S2", "k", 1));
         assert!(a.remove("S2"));
-        assert!(!a.verify("S2", &key));
+        assert!(a.by_key("k").is_none());
         assert!(!a.remove("S2"));
     }
 
@@ -234,16 +253,31 @@ mod tests {
         assert!(a.add_code("bad name", 0).is_err());
         assert!(a.add_code("", 0).is_err());
         let code = a.add_code("S2", 0).unwrap();
-        a.redeem(&code, "S2", 1).unwrap();
+        a.redeem(&code, "S2", "k", 1);
         assert!(a.add_code("S2", 2).is_err());
     }
 
     #[test]
-    fn the_file_round_trips() {
+    fn the_file_round_trips_and_old_entries_are_ignored() {
         let mut a = Allowed::default();
         let code = a.add_code("S2", 5).unwrap();
-        a.redeem(&code, "S2", 6).unwrap();
+        a.redeem(&code, "S2", "k", 6);
+        a.touch("k", 7, "10.0.0.2");
         a.add_code("S3", 7).unwrap();
         assert_eq!(Allowed::parse(&a.to_text()), a);
+        assert_eq!(Allowed::parse("SERVER\tS1\tsecret\t5\n"), Allowed::default());
+    }
+
+    #[test]
+    fn the_backup_master_gets_the_list_with_the_master_and_without_itself() {
+        let mut a = Allowed::default();
+        for (name, key) in [("B", "kb"), ("C", "kc")] {
+            let code = a.add_code(name, 0).unwrap();
+            a.redeem(&code, name, key, 1);
+        }
+        let mut b = Allowed::default();
+        b.set_roster(&a.roster("M", "km"), "kb");
+        let names: Vec<&str> = b.servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["M", "C"]);
     }
 }
