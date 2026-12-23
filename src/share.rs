@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use arsenal_share::allowed::{self, Allowed};
-use arsenal_share::commands::{self, Command};
+use arsenal_share::commands::{self, Command as ShareCommand};
 use arsenal_share::status::{self, StatusInfo};
 
 use crate::settings::{ShareRole, ShareSettings};
@@ -78,7 +78,7 @@ impl ShareControl {
         if self.servers.servers.iter().any(|s| s.name == name) {
             bail!("{name} is already on the list");
         }
-        commands::send(folder, &Command::Add(name.to_string()))
+        commands::send(folder, &ShareCommand::Add(name.to_string()))
             .context("Could not send the request to the service")?;
         self.last_poll = None;
         Ok(())
@@ -86,7 +86,7 @@ impl ShareControl {
 
     /// Takes a server off the list, or cancels its waiting join code.
     pub fn remove_server(&mut self, folder: &Path, name: &str) -> Result<()> {
-        commands::send(folder, &Command::Remove(name.to_string()))
+        commands::send(folder, &ShareCommand::Remove(name.to_string()))
             .context("Could not send the request to the service")?;
         self.last_poll = None;
         Ok(())
