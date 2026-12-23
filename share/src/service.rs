@@ -1,11 +1,11 @@
 //! The master and the member.
 //!
 //! Both work from the same two files in the server's Pesticide folder. The master also keeps
-//! the ledger: every change it has accepted, in the order it received them.
+//! the ledger: every change it has accepted, in the order it received them. A member keeps its own
+//! changes, because Pesticide deletes them from the outbox once they are confirmed.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::allowed::Allowed;
 use crate::change::Change;
 use crate::commands::{self, Command};
-use crate::files::{inbox_text, read_outbox, share_dir, write_inbox, INBOX};
+use crate::files::{append_line, inbox_text, read_outbox, share_dir, write_inbox, INBOX};
 use crate::net::LineConn;
 use crate::status::{now_seconds, Status, StatusInfo};
 
@@ -62,7 +62,7 @@ impl Ledger {
             for line in text.lines() {
                 if let Some((_, rest)) = line.split_once('\t') {
                     if let Some(change) = Change::parse(rest) {
-                        ledger.insert(change, false);
+                        let _ = ledger.insert(change, false);
                     }
                 }
             }
@@ -71,23 +71,23 @@ impl Ledger {
         ledger
     }
 
-    fn insert(&mut self, change: Change, save: bool) -> Option<u64> {
-        if !self.ids.insert(change.id()) {
-            return None;
+    /// Adds a change, unless it is already here. With `save` it is on the disk first.
+    fn insert(&mut self, change: Change, save: bool) -> std::io::Result<Option<u64>> {
+        if self.ids.contains(&change.id()) {
+            return Ok(None);
         }
         let seq = self.entries.len() as u64 + 1;
         if save {
             if let Some(path) = &self.file {
-                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = writeln!(file, "{seq}\t{}", change.to_line());
-                }
+                append_line(path, &format!("{seq}\t{}", change.to_line()))?;
             }
         }
+        self.ids.insert(change.id());
         self.entries.push((seq, change));
-        Some(seq)
+        Ok(Some(seq))
     }
 
-    fn add(&mut self, change: Change) -> Option<u64> {
+    fn add(&mut self, change: Change) -> std::io::Result<Option<u64>> {
         self.insert(change, true)
     }
 
@@ -249,13 +249,14 @@ fn run_master(
         {
             let mut ledger = ledger.lock().map_err(|_| "Ledger lock failed".to_string())?;
             let known = ledger.highest_number_from(&me);
-            for change in read_outbox(&config.folder) {
-                if change.server == me && change.number > known {
-                    ledger.add(change);
+            for change in read_outbox(&config.folder, &me) {
+                // A change that could not be saved is tried again, and so are the ones after it.
+                if change.number > known && ledger.add(change).is_err() {
+                    break;
                 }
             }
             let confirmed = ledger.highest_number_from(&me);
-            let text = inbox_text(confirmed, ledger.max_seq(), &ledger.changes_not_from(&me));
+            let text = inbox_text(confirmed, &ledger.changes_not_from(&me));
             if text != last_inbox && write_inbox(&config.folder, &text).is_ok() {
                 last_inbox = text;
             }
@@ -361,7 +362,7 @@ fn serve_member(
                 if let Some(change) = Change::parse(rest) {
                     if change.server == member {
                         let id = change.id();
-                        ledger.lock().map_err(lock_error)?.add(change);
+                        ledger.lock().map_err(lock_error)?.add(change)?;
                         conn.send(&format!("ACK\t{id}"))?;
                     }
                 }
@@ -391,11 +392,12 @@ fn run_member(
     status: &Status,
 ) -> Result<(), String> {
     let mut received: Vec<(u64, Change)> = Vec::new();
+    let mut own = read_own(&config.folder, &config.server_id);
     let mut confirmed = 0u64;
     let mut last_inbox = String::new();
 
     // The inbox file tells Pesticide that Arsenal is present, so it exists from the start.
-    let first = inbox_text(0, 0, &[]);
+    let first = inbox_text(0, &[]);
     if !config.folder.join(INBOX).exists() {
         write_inbox(&config.folder, &first).map_err(|e| format!("Could not write the inbox: {e}"))?;
         last_inbox = first;
@@ -431,6 +433,7 @@ fn run_member(
                             stop,
                             status,
                             &mut received,
+                            &mut own,
                             &mut confirmed,
                             &mut last_inbox,
                         );
@@ -451,6 +454,20 @@ fn run_member(
             thread::sleep(Duration::from_millis(200));
         }
     }
+}
+
+/// Every change this member has sent. A master that comes back from an old backup gets them again.
+fn own_path(folder: &Path) -> PathBuf {
+    share_dir(folder).join("own.txt")
+}
+
+fn read_own(folder: &Path, server_id: &str) -> Vec<Change> {
+    fs::read_to_string(own_path(folder))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(Change::parse)
+        .filter(|c| c.server == server_id)
+        .collect()
 }
 
 fn key_path(folder: &Path) -> PathBuf {
@@ -510,6 +527,7 @@ fn member_session(
     stop: &Arc<AtomicBool>,
     status: &Status,
     received: &mut Vec<(u64, Change)>,
+    own: &mut Vec<Change>,
     confirmed: &mut u64,
     last_inbox: &mut String,
 ) -> std::io::Result<()> {
@@ -584,16 +602,22 @@ fn member_session(
             }
         }
 
-        for change in read_outbox(&config.folder) {
-            if change.server == config.server_id && change.number > pushed {
+        let saved = own.iter().map(|c| c.number).max().unwrap_or(0);
+        for change in read_outbox(&config.folder, &config.server_id) {
+            if change.number > saved {
+                append_line(&own_path(&config.folder), &change.to_line())?;
+                own.push(change);
+            }
+        }
+        for change in own.iter() {
+            if change.number > pushed {
                 conn.send(&format!("PUSH\t{}", change.to_line()))?;
                 pushed = change.number;
             }
         }
 
-        let seq = received.iter().map(|(s, _)| *s).max().unwrap_or(0);
         let changes: Vec<Change> = received.iter().map(|(_, c)| c.clone()).collect();
-        let text = inbox_text(*confirmed, seq, &changes);
+        let text = inbox_text(*confirmed, &changes);
         if text != *last_inbox && write_inbox(&config.folder, &text).is_ok() {
             *last_inbox = text;
         }
@@ -624,14 +648,27 @@ mod tests {
         Change {
             server: server.into(),
             number,
-            time,
+            time: 1_798_000_000 + time,
             kind: kind.into(),
-            player_id: player.into(),
+            player_id: format!("{player:-<36}"),
             player_name: "N".into(),
             admin: "A".into(),
             reason: "R".into(),
             length: "0".into(),
         }
+    }
+
+    /// Writes the outbox the way Pesticide does.
+    fn write_outbox(dir: &Path, changes: &[Change]) {
+        let mut text = format!("// Written by Pesticide, do not edit.\nLines; {}\n", changes.len());
+        for c in changes {
+            let kind = if c.kind == "BAN" { "Ban" } else { "Un-ban" };
+            text.push_str(&format!(
+                "{kind}; {}; {}; {}; {}; {}; {}\n",
+                c.number, c.time, c.player_id, c.player_name, c.admin, c.reason
+            ));
+        }
+        fs::write(dir.join(OUTBOX), text).unwrap();
     }
 
     fn wait_for(mut check: impl FnMut() -> bool) -> bool {
@@ -652,9 +689,9 @@ mod tests {
     #[test]
     fn the_ledger_ignores_a_change_it_already_has() {
         let mut ledger = Ledger::default();
-        assert_eq!(ledger.add(ban("A", 1, 5, "BAN", "p")), Some(1));
-        assert_eq!(ledger.add(ban("A", 1, 5, "BAN", "p")), None);
-        assert_eq!(ledger.add(ban("A", 2, 6, "BAN", "q")), Some(2));
+        assert_eq!(ledger.add(ban("A", 1, 5, "BAN", "p")).unwrap(), Some(1));
+        assert_eq!(ledger.add(ban("A", 1, 5, "BAN", "p")).unwrap(), None);
+        assert_eq!(ledger.add(ban("A", 2, 6, "BAN", "q")).unwrap(), Some(2));
         assert_eq!(ledger.highest_number_from("A"), 2);
         assert_eq!(ledger.since(1).len(), 1);
     }
@@ -724,16 +761,12 @@ mod tests {
         let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
         let (n_stop, n_handle) = join_member(&master_dir, &member_dir, "N", addr);
         let (o_stop, o_handle) = join_member(&master_dir, &other_dir, "O", addr);
-        assert!(wait_for(|| inbox(&member_dir).starts_with("#ARSENAL-SHARE")));
+        assert!(wait_for(|| inbox(&member_dir).starts_with("Version; ")));
 
         // The master goes offline. Server N bans a player in the meantime.
         m_stop.store(true, Ordering::Relaxed);
         m_handle.join().unwrap().unwrap();
-        fs::write(
-            member_dir.join(OUTBOX),
-            format!("{}\n", ban("N", 1, 500, "BAN", "player-x").to_line()),
-        )
-        .unwrap();
+        write_outbox(&member_dir, &[ban("N", 1, 500, "BAN", "player-x")]);
         thread::sleep(Duration::from_millis(500));
         assert!(!inbox(&other_dir).contains("player-x"));
 
@@ -758,15 +791,7 @@ mod tests {
         let master_dir = temp_folder("old-master");
         let member_dir = temp_folder("old-member");
 
-        fs::write(
-            master_dir.join(OUTBOX),
-            format!(
-                "{}\n{}\n",
-                ban("M", 1, 10, "BAN", "player-1").to_line(),
-                ban("M", 2, 20, "BAN", "player-2").to_line()
-            ),
-        )
-        .unwrap();
+        write_outbox(&master_dir, &[ban("M", 1, 10, "BAN", "player-1"), ban("M", 2, 20, "BAN", "player-2")]);
         let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
         let (n_stop, n_handle) = join_member(&master_dir, &member_dir, "N", addr);
         assert!(wait_for(|| inbox(&member_dir).contains("player-2")));
@@ -779,15 +804,7 @@ mod tests {
         fs::write(&ledger_path, format!("{first_line}\n")).unwrap();
 
         // A new change is made on the master. It takes the place the member already has.
-        fs::write(
-            master_dir.join(OUTBOX),
-            format!(
-                "{}\n{}\n",
-                ban("M", 2, 20, "BAN", "player-2").to_line(),
-                ban("M", 3, 30, "BAN", "player-3").to_line()
-            ),
-        )
-        .unwrap();
+        write_outbox(&master_dir, &[ban("M", 2, 20, "BAN", "player-2"), ban("M", 3, 30, "BAN", "player-3")]);
         let (m2_stop, m2_handle, _) = start_master(&master_dir, &addr.to_string());
         assert!(wait_for(|| inbox(&member_dir).contains("player-3")), "member: {}", inbox(&member_dir));
 
@@ -797,6 +814,57 @@ mod tests {
         n_handle.join().unwrap().unwrap();
         fs::remove_dir_all(master_dir).unwrap();
         fs::remove_dir_all(member_dir).unwrap();
+    }
+
+    #[test]
+    fn a_restored_master_gets_changes_pesticide_has_already_deleted() {
+        let master_dir = temp_folder("gone-master");
+        let member_dir = temp_folder("gone-member");
+        let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
+        let (n_stop, n_handle) = join_member(&master_dir, &member_dir, "N", addr);
+        write_outbox(&member_dir, &[ban("N", 1, 10, "BAN", "player-1"), ban("N", 2, 20, "BAN", "player-2")]);
+        assert!(wait_for(|| inbox(&member_dir).contains("Received; 2\n")));
+
+        // Pesticide deletes what is confirmed. Then everything goes down, and the master loses both.
+        write_outbox(&member_dir, &[]);
+        for stop in [&m_stop, &n_stop] {
+            stop.store(true, Ordering::Relaxed);
+        }
+        m_handle.join().unwrap().unwrap();
+        n_handle.join().unwrap().unwrap();
+        fs::remove_file(master_dir.join("Share").join("ledger.txt")).unwrap();
+        fs::remove_file(master_dir.join(INBOX)).unwrap();
+
+        let (m_stop, m_handle, addr) = start_master(&master_dir, "127.0.0.1:0");
+        let (n_stop, n_handle) = start(Config {
+            folder: member_dir.clone(),
+            server_id: "N".into(),
+            role: Role::Member { master: addr.to_string() },
+            join_code: String::new(),
+        });
+        assert!(wait_for(|| {
+            let text = inbox(&master_dir);
+            text.contains("Ban; N-1;") && text.contains("Ban; N-2;")
+        }));
+
+        m_stop.store(true, Ordering::Relaxed);
+        n_stop.store(true, Ordering::Relaxed);
+        m_handle.join().unwrap().unwrap();
+        n_handle.join().unwrap().unwrap();
+        fs::remove_dir_all(master_dir).unwrap();
+        fs::remove_dir_all(member_dir).unwrap();
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_saved_is_not_accepted() {
+        let dir = temp_folder("nosave");
+        // A folder in place of the file cannot be written to.
+        let mut ledger = Ledger { file: Some(dir.clone()), ..Ledger::default() };
+        assert!(ledger.add(ban("A", 1, 5, "BAN", "p")).is_err());
+        assert_eq!(ledger.highest_number_from("A"), 0);
+        ledger.file = Some(dir.join("ledger.txt"));
+        assert_eq!(ledger.add(ban("A", 1, 5, "BAN", "p")).unwrap(), Some(1));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -831,16 +899,8 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
 
         // The master and the member each have a ban waiting in their outbox.
-        fs::write(
-            master_dir.join(OUTBOX),
-            format!("{}\n", ban("M", 1, 100, "BAN", "player-a").to_line()),
-        )
-        .unwrap();
-        fs::write(
-            member_dir.join(OUTBOX),
-            format!("{}\n", ban("N", 1, 200, "BAN", "player-b").to_line()),
-        )
-        .unwrap();
+        write_outbox(&master_dir, &[ban("M", 1, 100, "BAN", "player-a")]);
+        write_outbox(&member_dir, &[ban("N", 1, 200, "BAN", "player-b")]);
 
         let (tx, rx) = mpsc::channel();
         let master_config = Config {
@@ -879,25 +939,17 @@ mod tests {
             inbox(&master_dir)
         );
         // The master confirms the member's change, so Pesticide can drop it from its outbox.
-        assert!(wait_for(|| inbox(&member_dir).contains("#CONFIRMED\t1")));
+        assert!(wait_for(|| inbox(&member_dir).contains("Received; 1\n")));
         // A change never comes back to the server it came from.
         assert!(!inbox(&member_dir).contains("player-b"));
         assert!(!inbox(&master_dir).contains("player-a"));
 
         // A later un-ban from the member replaces the master's view of that ban.
         let unban = ban("N", 2, 300, "UNBAN", "player-b");
-        fs::write(
-            member_dir.join(OUTBOX),
-            format!(
-                "{}\n{}\n",
-                ban("N", 1, 200, "BAN", "player-b").to_line(),
-                unban.to_line()
-            ),
-        )
-        .unwrap();
+        write_outbox(&member_dir, &[ban("N", 1, 200, "BAN", "player-b"), unban.clone()]);
         assert!(wait_for(|| {
             let text = inbox(&master_dir);
-            text.contains("UNBAN") && !text.contains("\tBAN\tplayer-b")
+            text.contains("Un-ban; N-2;") && !text.contains("\nBan; ")
         }));
 
         // The code worked once: the server is on the list, online, and the code is gone.

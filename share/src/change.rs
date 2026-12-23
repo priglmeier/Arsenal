@@ -1,5 +1,8 @@
 //! One Pesticide change, its one-line text form, and the rule for combining bans.
 //!
+//! This text form is only for the service's own files and for the network. The files that
+//! Pesticide reads and writes have their own format, in `files.rs`.
+//!
 //! A change is one line with eight fields separated by tabs:
 //! `id  time  type  player-id  player-name  admin  reason  length`
 //!
@@ -78,9 +81,10 @@ impl Change {
         })
     }
 
-    /// Orders changes by time, then by number and server, so every machine picks the same winner.
-    fn age_key(&self) -> (i64, u64, &str) {
-        (self.time, self.number, &self.server)
+    /// Orders changes by time. At the same second a ban wins, as in Pesticide. After that the
+    /// number and server decide, so every machine picks the same winner.
+    fn age_key(&self) -> (i64, bool, u64, &str) {
+        (self.time, self.kind == "BAN", self.number, &self.server)
     }
 }
 
@@ -197,5 +201,6 @@ mod tests {
         let a = vec![change("A", 1, 100, "BAN", "p"), change("B", 1, 100, "UNBAN", "p")];
         let b = vec![change("B", 1, 100, "UNBAN", "p"), change("A", 1, 100, "BAN", "p")];
         assert_eq!(resolve_bans(a.iter()), resolve_bans(b.iter()));
+        assert_eq!(resolve_bans(a.iter())[0].kind, "BAN");
     }
 }
