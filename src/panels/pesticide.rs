@@ -223,9 +223,15 @@ fn start(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, done: &str) {
             state.set_status(done, false);
             ui.data_mut(|d| d.remove::<String>(start_error_id()));
         }
-        Err(err) => ui.data_mut(|d| {
-            d.insert_temp(start_error_id(), format!("{err:#}"));
-        }),
+        Err(err) => {
+            if dir.is_dir() {
+                arsenal_share::log::Log::new(dir)
+                    .error(&format!("Sharing did not start; Reason: {err:#}"));
+            }
+            ui.data_mut(|d| {
+                d.insert_temp(start_error_id(), format!("{err:#}"));
+            });
+        }
     }
 }
 

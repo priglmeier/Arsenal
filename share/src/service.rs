@@ -537,7 +537,14 @@ fn run_with(
             ..StatusInfo::default()
         });
     };
-    log.info(&format!("Sharing started; Server: {server}"));
+    let role = match &config.role {
+        Role::Master { listen } => format!("Role: Master; Listen On: {listen}"),
+        Role::Member { master } => format!("Role: Member; Master Address: {master}"),
+    };
+    log.info(&format!(
+        "Sharing started; Server: {server}; {role}; Folder: {}",
+        config.folder.display()
+    ));
     let result = run_node(config, &stop, &status, bound, &log);
     match &result {
         Ok(()) => {
@@ -722,6 +729,8 @@ struct Exchange {
     received: Vec<Change>,
     /// What to answer: the highest number from each server.
     saved: BTreeMap<String, u64>,
+    /// Both sides had the same changes once since they connected.
+    is_even: bool,
 }
 
 impl Exchange {
@@ -734,6 +743,7 @@ impl Exchange {
             sent: Vec::new(),
             received: Vec::new(),
             saved: BTreeMap::new(),
+            is_even: false,
         }
     }
 
@@ -810,6 +820,15 @@ impl Exchange {
             let line = format!("CHANGE\t{}", change.to_line());
             self.sent.push(change);
             conn.send(&line)?;
+        }
+        if !self.is_even && self.sent.is_empty() {
+            let ledger = lock(&node.ledger);
+            let count = ledger.entries.len();
+            let has_all = |(server, number): (&String, &u64)| ledger.highest_number_from(server) >= *number;
+            if self.next == count && self.has.iter().all(has_all) {
+                self.is_even = true;
+                self.log.info(&format!("Up to date; Server: {}; Changes stored: {count}", self.peer));
+            }
         }
         Ok(())
     }
@@ -1902,7 +1921,7 @@ mod tests {
             (&m, ["Received from N; Type: Ban;", "Sent to N; Type: Un-ban;", "Connected; Server: N;"]),
             (&n, ["Sent to M; Type: Ban;", "Received from M; Type: Un-ban;", "Connected to the master; Server: M;"]),
         ] {
-            for text in texts.iter().chain(&["Sharing started;", "New on this server;", "Given to Pesticide;"]) {
+            for text in texts.iter().chain(&["Sharing started;", "Up to date;", "New on this server;", "Given to Pesticide;"]) {
                 assert!(wait_for(|| log_of(server).contains(&format!("INFO: {text}"))), "{text}\n{}", log_of(server));
             }
         }
