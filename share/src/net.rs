@@ -321,23 +321,27 @@ impl Pending {
         self.wire.send(&frame)
     }
 
-    /// Accepts a join. A wrong code is refused with the `PermissionDenied` error.
-    pub fn accept_join(mut self, me: &Identity, code: &str) -> io::Result<SecureConn> {
-        let psk = join_psk(code);
+    /// Accepts a join with any of these codes, and returns the one that was used. A wrong code is
+    /// refused with the `PermissionDenied` error.
+    pub fn accept_join(mut self, me: &Identity, codes: &[String]) -> io::Result<(SecureConn, String)> {
         let hello = self.hello.clone();
-        let mut noise = builder(JOIN_PATTERN, me, hello.as_bytes())?
-            .psk(0, &psk)
-            .and_then(|b| b.build_responder())
-            .map_err(noise_error)?;
         let first = self.wire.wait()?;
-        if read_step(&mut noise, &first).is_err() {
-            self.deny(BAD_CODE)?;
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, BAD_CODE));
+        for code in codes {
+            let psk = join_psk(code);
+            let mut noise = builder(JOIN_PATTERN, me, hello.as_bytes())?
+                .psk(0, &psk)
+                .and_then(|b| b.build_responder())
+                .map_err(noise_error)?;
+            if read_step(&mut noise, &first).is_err() {
+                continue;
+            }
+            self.wire.write_step(&mut noise, true)?;
+            let last = self.wire.wait()?;
+            read_step(&mut noise, &last)?;
+            return Ok((SecureConn::start(self.wire, noise)?, code.clone()));
         }
-        self.wire.write_step(&mut noise, true)?;
-        let last = self.wire.wait()?;
-        read_step(&mut noise, &last)?;
-        SecureConn::start(self.wire, noise)
+        self.deny(BAD_CODE)?;
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, BAD_CODE))
     }
 
     pub fn accept_session(mut self, me: &Identity) -> io::Result<SecureConn> {
@@ -355,10 +359,10 @@ impl Pending {
     }
 }
 
-pub const BAD_CODE: &str = "The code was not accepted";
+pub const BAD_CODE: &str = "The join code is wrong. Compare it with the one on the master";
 
-/// The start of the refusal when the master has no code for that server name.
-pub const NO_CODE: &str = "The master has no join code for the server name";
+pub const NO_CODE: &str = "The master has no active join code. Create one there with Add Server";
+pub const TOO_MANY: &str = "Too many wrong codes. Wait a minute";
 
 fn connect(address: &str) -> io::Result<TcpStream> {
     let found = address.to_socket_addrs().map_err(|err| {

@@ -31,7 +31,7 @@ use crate::files::{append_line, inbox_text, read_outbox, share_dir, write_inbox}
 use crate::group::{port_of, Group, Peer, Saved};
 use crate::identity::Identity;
 use crate::log::Log;
-use crate::net::{Incoming, Pending, SecureConn, BAD_CODE, NO_CODE};
+use crate::net::{Incoming, Pending, SecureConn, BAD_CODE, NO_CODE, TOO_MANY};
 use crate::status::{self, now_seconds, Status, StatusInfo};
 
 /// The role from the settings. It decides only until there is a group record.
@@ -865,30 +865,42 @@ fn serve_join(node: &Node, pending: Pending) -> io::Result<()> {
     }
     if node.fails.blocked() {
         node.log.warn_once(&format!("Too many wrong join codes; Address: {address}"));
-        return pending.refuse("Too many wrong codes. Wait a minute");
+        return pending.refuse(TOO_MANY);
     }
-    let code = lock(&node.allowed).code_for(&name, now_seconds());
-    let Some(code) = code.filter(|_| valid_name(&name)) else {
-        node.fails.add();
+    if !valid_name(&name) {
+        refused("Its name is not valid");
+        return pending.refuse("This server's name is not valid");
+    }
+    let codes = lock(&node.allowed).waiting_codes(now_seconds());
+    if codes.is_empty() {
         refused(NO_CODE);
-        return pending.refuse(&format!("{NO_CODE} {name}. Check the name, or create a new code"));
-    };
-    let mut conn = pending.accept_join(&node.identity, &code).inspect_err(|err| {
+        return pending.refuse(NO_CODE);
+    }
+    let (mut conn, code) = pending.accept_join(&node.identity, &codes).inspect_err(|err| {
         if err.kind() == io::ErrorKind::PermissionDenied {
             node.fails.add();
             refused(BAD_CODE);
         }
     })?;
-    let joined = {
+    let joined = if name == node.config.server_id {
+        Err(format!("The master is already named {name}. Change the name here"))
+    } else {
         let mut list = lock(&node.allowed);
-        list.redeem(&code, &name, &conn.peer, now_seconds()) && list.save(&node.config.folder).is_ok()
+        list.redeem(&code, &name, &conn.peer, now_seconds()).and_then(|()| {
+            list.save(&node.config.folder)
+                .map_err(|err| format!("The master could not save its list: {err}"))
+        })
     };
-    match node.group().filter(|_| joined) {
-        Some(group) => {
+    match (joined, node.group()) {
+        (Ok(()), Some(group)) => {
             node.log.info(&format!("Joined; Server: {name}; Address: {address}"));
             conn.send(&format!("JOINED\t{}", group.to_line()))?
         }
-        None => conn.send(&format!("DENIED\t{BAD_CODE}"))?,
+        (Err(why), _) => {
+            refused(&why);
+            conn.send(&format!("DENIED\t{why}"))?
+        }
+        (Ok(()), None) => conn.send("DENIED\tThis server is not the master")?,
     }
     conn.finish();
     Ok(())
@@ -1135,6 +1147,9 @@ fn join_if_asked(node: &Node) -> Option<String> {
     let joined = SecureConn::join(master, &node.identity, &node.config.server_id, &code)
         .and_then(|mut conn| {
             let line = conn.wait()?;
+            if let Some(why) = line.strip_prefix("DENIED\t") {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, why.to_string()));
+            }
             line.strip_prefix("JOINED\t")
                 .and_then(Group::parse)
                 .filter(|g| g.master.key == conn.peer)
@@ -1155,7 +1170,7 @@ fn join_if_asked(node: &Node) -> Option<String> {
                 let state = if is_refused { "denied" } else { "disconnected" };
                 node.set_link(state, &format!("{master}: {why}"));
             }
-            (is_refused && (why == BAD_CODE || why.starts_with(NO_CODE))).then_some(why)
+            (is_refused && why != TOO_MANY).then_some(why)
         }
     }
 }
@@ -1932,14 +1947,24 @@ mod tests {
     fn a_failed_join_says_what_is_wrong() {
         let m = master("why");
         let code = new_code(&m, "N");
-        // The name on the member is not the one the code was created for.
+        // The name on the member is not the one the code was created for. That does not matter.
         let role = Role::Member { master: m.addr.clone() };
-        let n = server("why", "Other", role, code.clone());
-        assert!(wait_for(|| n.info().state == "needs code"));
-        assert!(n.info().message.contains("no join code for the server name Other"), "{:?}", n.info());
+        let n = server("why", "Other", role.clone(), code.clone());
+        assert!(wait_for(|| n.info().state == "connected"), "{:?}", n.info());
+        assert_eq!(Allowed::load(&m.dir).servers[0].name, "Other");
+        // The code was used, and there is no other.
+        let p = server("why", "P", role.clone(), code.clone());
+        assert!(wait_for(|| p.info().state == "needs code"));
+        assert!(p.info().message.contains("no active join code"), "{:?}", p.info());
+        // A name can be there only once.
+        let q = server("why2", "Other", role.clone(), new_code(&m, "Q"));
+        assert!(wait_for(|| q.info().state == "needs code"));
+        assert!(q.info().message.contains("already named Other"), "{:?}", q.info());
+        let r = server("why", "R", role, "AAAA-AAAA-AAAA".into());
+        assert!(wait_for(|| r.info().message.contains("The join code is wrong")), "{:?}", r.info());
         let log = fs::read_to_string(crate::log::file_for_today(&m.dir)).unwrap();
         assert!(log.contains("Reached by another computer; Address: 127.0.0.1"), "{log}");
-        assert!(log.contains("Join refused; Server: Other;"), "{log}");
+        assert!(log.contains("Join refused; Server: R;"), "{log}");
         // A wrong port is no refusal by the master.
         let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let o = server("why", "N", Role::Member { master: free.to_string() }, code);

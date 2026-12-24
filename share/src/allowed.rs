@@ -132,29 +132,34 @@ impl Allowed {
         Ok(code)
     }
 
-    /// The code that waits for this server, in its plain form.
-    pub fn code_for(&self, name: &str, now: u64) -> Option<String> {
+    /// Every code that can still be used, in its plain form.
+    pub fn waiting_codes(&self, now: u64) -> Vec<String> {
         self.codes
             .iter()
-            .find(|c| c.name == name && c.expires >= now)
+            .filter(|c| c.expires >= now)
             .map(|c| normalize_code(&c.code))
+            .collect()
     }
 
-    /// Uses a code once: the server is put on the list with its public key. False when the code
-    /// is not there any more.
-    pub fn redeem(&mut self, code: &str, name: &str, key: &str, now: u64) -> bool {
-        if self.code_for(name, now).as_deref() != Some(normalize_code(code).as_str()) {
-            return false;
+    /// Uses a code once: the server is put on the list with its public key, under the name it
+    /// gives itself. The name typed for the code on the master does not have to be the same.
+    pub fn redeem(&mut self, code: &str, name: &str, key: &str, now: u64) -> Result<(), String> {
+        let code = normalize_code(code);
+        if !self.waiting_codes(now).contains(&code) {
+            return Err("The join code expired. Create a new one on the master".into());
         }
-        self.codes.retain(|c| c.name != name);
-        self.servers.retain(|s| s.name != name && s.key != key);
+        if self.servers.iter().any(|s| s.name == name && s.key != key) {
+            return Err(format!("Another server is already named {name}. Change the name here"));
+        }
+        self.codes.retain(|c| normalize_code(&c.code) != code);
+        self.servers.retain(|s| s.key != key);
         self.servers.push(ServerEntry {
             name: name.to_string(),
             key: key.to_string(),
             last_seen: now,
             address: String::new(),
         });
-        true
+        Ok(())
     }
 
     /// Takes a server off the list, and any code waiting for it. Its key stops working at once.
@@ -217,22 +222,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_code_works_once_for_the_right_name() {
+    fn a_code_works_once_whatever_name_it_was_created_for() {
         let mut a = Allowed::default();
-        let code = a.add_code("S2", 1000).unwrap();
-        assert!(!a.redeem(&code, "S3", "k", 1001));
-        assert!(!a.redeem("AAAA-AAAA-AAAA", "S2", "k", 1001));
-        assert!(a.redeem(&code.to_lowercase().replace('-', " "), "S2", "k", 1001));
-        assert!(!a.redeem(&code, "S2", "k", 1002));
-        assert_eq!(a.by_key("k").unwrap().name, "S2");
-        assert!(a.by_key("other").is_none());
+        let code = a.add_code("test-1", 1000).unwrap();
+        assert!(a.redeem("AAAA-AAAA-AAAA", "Test-1", "k", 1001).is_err());
+        a.redeem(&code.to_lowercase().replace('-', " "), "Test-1", "k", 1001).unwrap();
+        assert!(a.redeem(&code, "Test-1", "k", 1002).is_err());
+        assert_eq!(a.by_key("k").unwrap().name, "Test-1");
+        assert!(a.codes.is_empty() && a.by_key("other").is_none());
+        // Two servers cannot have the same name, and the code stays for another try.
+        let code = a.add_code("other", 1003).unwrap();
+        assert!(a.redeem(&code, "Test-1", "k2", 1004).unwrap_err().contains("already named"));
+        a.redeem(&code, "Test-2", "k2", 1005).unwrap();
+        assert_eq!(a.servers.len(), 2);
     }
 
     #[test]
     fn a_code_expires_after_ten_minutes() {
         let mut a = Allowed::default();
         let code = a.add_code("S2", 1000).unwrap();
-        assert!(!a.redeem(&code, "S2", "k", 1000 + CODE_LIFETIME + 1));
+        assert!(a.redeem(&code, "S2", "k", 1000 + CODE_LIFETIME + 1).is_err());
         a.purge(1000 + CODE_LIFETIME + 1);
         assert!(a.codes.is_empty());
     }
@@ -241,7 +250,7 @@ mod tests {
     fn a_removed_server_loses_its_key() {
         let mut a = Allowed::default();
         let code = a.add_code("S2", 0).unwrap();
-        assert!(a.redeem(&code, "S2", "k", 1));
+        a.redeem(&code, "S2", "k", 1).unwrap();
         assert!(a.remove("S2"));
         assert!(a.by_key("k").is_none());
         assert!(!a.remove("S2"));
@@ -253,7 +262,7 @@ mod tests {
         assert!(a.add_code("bad name", 0).is_err());
         assert!(a.add_code("", 0).is_err());
         let code = a.add_code("S2", 0).unwrap();
-        a.redeem(&code, "S2", "k", 1);
+        a.redeem(&code, "S2", "k", 1).unwrap();
         assert!(a.add_code("S2", 2).is_err());
     }
 
@@ -261,7 +270,7 @@ mod tests {
     fn the_file_round_trips_and_old_entries_are_ignored() {
         let mut a = Allowed::default();
         let code = a.add_code("S2", 5).unwrap();
-        a.redeem(&code, "S2", "k", 6);
+        a.redeem(&code, "S2", "k", 6).unwrap();
         a.touch("k", 7, "10.0.0.2");
         a.add_code("S3", 7).unwrap();
         assert_eq!(Allowed::parse(&a.to_text()), a);
@@ -273,7 +282,7 @@ mod tests {
         let mut a = Allowed::default();
         for (name, key) in [("B", "kb"), ("C", "kc")] {
             let code = a.add_code(name, 0).unwrap();
-            a.redeem(&code, name, key, 1);
+            a.redeem(&code, name, key, 1).unwrap();
         }
         let mut b = Allowed::default();
         b.set_roster(&a.roster("M", "km"), "kb");
