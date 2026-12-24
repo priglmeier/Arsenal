@@ -1,7 +1,8 @@
 //! The service's status file, which Arsenal reads to show what the service is doing.
 //!
 //! `Share/service.status` holds `key=value` lines: `state`, `role`, `server`, `pid`,
-//! `updated` (seconds since 1970), `message`, `master`, `backup`, and `backup_address`. A copy that was updated in the last
+//! `updated` (seconds since 1970), `message`, `master`, `backup`, `backup_address`,
+//! and `saved` (how the last backup or restore went). A copy that was updated in the last
 //! few seconds means a service is running.
 
 use std::fs;
@@ -33,7 +34,7 @@ impl Status {
     /// Writes the status. The process and the time are filled in here.
     pub fn write(&self, info: &StatusInfo) {
         let text = format!(
-            "state={}\nrole={}\nserver={}\npid={}\nupdated={}\nmessage={}\nmaster={}\nbackup={}\nbackup_address={}\nprogram=arsenal\n",
+            "state={}\nrole={}\nserver={}\npid={}\nupdated={}\nmessage={}\nmaster={}\nbackup={}\nbackup_address={}\nsaved={}\nprogram=arsenal\n",
             info.state,
             info.role,
             info.server,
@@ -43,6 +44,7 @@ impl Status {
             info.master,
             info.backup,
             info.backup_address,
+            info.saved.replace(['\n', '\r'], " "),
         );
         let _ = fs::write(self.dir.join(STATUS_FILE), text);
     }
@@ -73,6 +75,8 @@ pub struct StatusInfo {
     pub master: String,
     pub backup: String,
     pub backup_address: String,
+    /// How the last backup or restore went. A problem starts with `!`.
+    pub saved: String,
     /// False for the separate program that did the sharing before it was built into Arsenal.
     pub in_arsenal: bool,
 }
@@ -96,6 +100,7 @@ impl StatusInfo {
                 "master" => info.master = value.to_string(),
                 "backup" => info.backup = value.to_string(),
                 "backup_address" => info.backup_address = value.to_string(),
+                "saved" => info.saved = value.to_string(),
                 "program" => info.in_arsenal = value == "arsenal",
                 _ => {}
             }

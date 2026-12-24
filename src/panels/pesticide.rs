@@ -157,8 +157,6 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
         }
         if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
             state.share.stop();
-            state.settings.share.on = false;
-            state.persist_settings();
             state.set_status("Sharing stopped", false);
             ui.data_mut(|d| d.remove::<String>(start_error_id()));
         }
@@ -168,7 +166,8 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
         {
             start(state, ui, folder.as_deref(), "Changes applied");
         }
-        if let Some(error) = ui.data(|d| d.get_temp::<String>(start_error_id())) {
+        let error = ui.data(|d| d.get_temp::<String>(start_error_id()));
+        if let Some(error) = error.or_else(|| state.share.resume_error.clone()) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
     });
@@ -191,6 +190,8 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     if is_master {
         ui.add_space(10.0);
         allowed_servers(state, ui, folder.as_deref(), running);
+        ui.add_space(10.0);
+        backups(state, ui, folder.as_deref(), running);
     }
 }
 
@@ -400,6 +401,95 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
             state.set_status(format!("{err:#}"), true);
         }
     }
+}
+
+/// The master's backups: the last one, Back Up Now, and Restore with a second click.
+fn backups(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, running: bool) {
+    const NOT_RUNNING: &str = "Sharing is not running";
+    ui.strong("Backups");
+    let shown = |b: &arsenal_share::backup::Backup| b.time.format("%m/%d/%Y %I:%M:%S %p").to_string();
+    let choice_id = egui::Id::new("pesticide_restore_choice");
+    let asked_id = egui::Id::new("pesticide_restore_asked");
+    let mut choice: String = ui.data_mut(|d| d.get_temp(choice_id).unwrap_or_default());
+    let mut asked: bool = ui.data_mut(|d| d.get_temp(asked_id).unwrap_or(false));
+    // The newest one, unless another one was picked that is still there.
+    let list = state.share.backups.clone();
+    let chosen = list.iter().find(|b| b.name == choice).or(list.first()).cloned();
+    let mut result = Ok(());
+
+    Grid::new("pesticide_backups")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Last Backup");
+            ui.horizontal(|ui| {
+                ui.label(list.first().map_or("None".to_string(), shown));
+                let button = ui
+                    .add_enabled(running, egui::Button::new("Back Up Now"))
+                    .on_disabled_hover_text(NOT_RUNNING);
+                if let (true, Some(dir)) = (button.clicked(), folder) {
+                    result = state.share.back_up(dir);
+                }
+            });
+            ui.end_row();
+
+            ui.label("Restore From");
+            ui.horizontal(|ui| {
+                let Some(chosen) = &chosen else {
+                    ui.weak("No backups yet");
+                    return;
+                };
+                ComboBox::from_id_source("pesticide_restore")
+                    .width(180.0)
+                    .selected_text(shown(chosen))
+                    .show_ui(ui, |ui| {
+                        crate::theme::use_highlight(ui);
+                        for b in &list {
+                            if ui.selectable_label(b.name == chosen.name, shown(b)).clicked() {
+                                choice = b.name.clone();
+                                asked = false;
+                            }
+                        }
+                    });
+                if !asked || !running {
+                    asked = ui
+                        .add_enabled(running, egui::Button::new("Restore"))
+                        .on_disabled_hover_text(NOT_RUNNING)
+                        .clicked();
+                    // A new daily backup does not change what is confirmed.
+                    choice = if asked { chosen.name.clone() } else { choice.clone() };
+                    return;
+                }
+                if ui.button("Confirm Restore").clicked() {
+                    asked = false;
+                    if let Some(dir) = folder {
+                        result = state.share.restore(dir, &chosen.name);
+                    }
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    asked = false;
+                }
+            });
+            ui.end_row();
+        });
+
+    let saved = state.share.info.as_ref().map_or("", |i| i.saved.as_str());
+    match saved.strip_prefix('!') {
+        Some(problem) => {
+            ui.colored_label(ui.visuals().error_fg_color, problem);
+        }
+        None if !saved.is_empty() => {
+            ui.label(saved);
+        }
+        None => {}
+    }
+    if let Err(err) = result {
+        state.set_status(format!("{err:#}"), true);
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(choice_id, choice);
+        d.insert_temp(asked_id, asked);
+    });
 }
 
 /// "12 s ago", "3 min ago", and so on. A server never seen shows a dash.

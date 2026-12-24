@@ -5,7 +5,9 @@
 //! All traffic is encrypted.
 
 pub mod allowed;
+pub mod backup;
 pub mod change;
+pub mod clock;
 pub mod commands;
 pub mod files;
 pub mod group;

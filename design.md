@@ -82,12 +82,15 @@ Arsenal is a desktop launcher for an Arma Reforger dedicated server on Windows a
 
 ## 5. Sharing
 
-- The sharing runs inside Arsenal. It starts with Arsenal when it was on before, and stops when Arsenal closes. Changes from that time are sent later.
+- The sharing runs inside Arsenal. Once it was set up it always starts with Arsenal, and it stops when Arsenal closes. Stop lasts until then. Changes from that time are sent later.
 - The sharing log has every connection, each change sent and received, and every error. Log › Pesticide shows it.
 - The Pesticide files follow Pesticide's `Sharing_File_Format.md`. The Pesticide project owns that format.
 - All traffic between servers is encrypted. Private keys never leave their computer.
 - Join codes and keys are never written to a log.
 - Every value that is typed has a visible way to use it: Join for a code, and Apply Changes for changed settings. A refusal is shown next to its button.
+- The master backs up the shared changes once a day and before each restore, and keeps 30 backups. They have no keys and no codes.
+- Restore only adds what is missing. The newest change of each player still wins, so a removed ban stays removed.
+- The master's clock counts. Differences to it are corrected and written to the sharing log.
 - There is only one master. The highest promotion number wins.
 
 ## 6. Command Line

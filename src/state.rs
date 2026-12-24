@@ -401,17 +401,11 @@ impl AppState {
         crate::share::effective_folder(&self.settings.share, self.profile_arg().as_deref())
     }
 
-    /// Starts the sharing with Arsenal when it was on before.
+    /// Starts the sharing with Arsenal, and again when it is not running although it should be.
     pub fn resume_sharing(&mut self) {
-        if !self.settings.share.on {
-            return;
-        }
-        let result = match self.pesticide_folder() {
-            Some(folder) => self.share.start(&self.settings.share, &folder),
-            None => Err(anyhow::anyhow!("The Pesticide folder was not found")),
-        };
-        if let Err(err) = result {
-            self.set_status(format!("Sharing did not start: {err:#}"), true);
+        if self.share.is_resume_due() {
+            let folder = self.pesticide_folder();
+            self.share.resume(&self.settings.share, folder.as_deref());
         }
     }
 
@@ -677,6 +671,7 @@ impl AppState {
     pub fn tick(&mut self) {
         self.issues = validate::validate(&self.config);
         self.attach_to_running_server();
+        self.resume_sharing();
         self.metrics.update(self.server.pid());
         let logs_root = self.logs_root();
         self.logfiles.set_root(logs_root);

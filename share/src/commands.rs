@@ -7,6 +7,8 @@
 //! - `REMOVE  name`: takes a server off the list
 //! - `BACKUP  name  address`: chooses the Backup Master and the address it is reached at
 //! - `NOBACKUP`: the group has no Backup Master any more
+//! - `SAVE`: creates a backup of the shared changes
+//! - `RESTORE  file`: adds what is missing from a backup
 //! - `PROMOTE`: on the Backup Master, turns it into the master
 
 use std::fs;
@@ -25,6 +27,8 @@ pub enum Command {
     Backup(String, String),
     NoBackup,
     Promote,
+    Save,
+    Restore(String),
 }
 
 fn commands_dir(folder: &Path) -> PathBuf {
@@ -44,6 +48,8 @@ pub fn send(folder: &Path, command: &Command) -> io::Result<()> {
         Command::Backup(name, address) => format!("BACKUP\t{name}\t{address}\n"),
         Command::NoBackup => "NOBACKUP\n".to_string(),
         Command::Promote => "PROMOTE\n".to_string(),
+        Command::Save => "SAVE\n".to_string(),
+        Command::Restore(name) => format!("RESTORE\t{name}\n"),
     };
     let temp = dir.join(format!("{nanos}.tmp"));
     fs::write(&temp, line)?;
@@ -74,6 +80,8 @@ pub fn take(folder: &Path) -> Vec<Command> {
                 }
                 ["NOBACKUP"] => out.push(Command::NoBackup),
                 ["PROMOTE"] => out.push(Command::Promote),
+                ["SAVE"] => out.push(Command::Save),
+                ["RESTORE", name] => out.push(Command::Restore(name.to_string())),
                 _ => {}
             }
         }
@@ -97,6 +105,8 @@ mod tests {
             Command::Backup("S4".into(), "10.0.0.4:7420".into()),
             Command::NoBackup,
             Command::Promote,
+            Command::Save,
+            Command::Restore("file.txt".into()),
         ];
         for command in &all {
             send(&dir, command).unwrap();

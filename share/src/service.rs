@@ -4,7 +4,8 @@
 //! Every server keeps a ledger with all changes it knows, its own included. Two servers that
 //! connect first tell each other how far they are, then each sends what the other one lacks. So
 //! nothing is lost while a server is offline, whichever server that is, and a master that comes
-//! back from an old backup gets everything again.
+//! back from an old backup gets everything again. A check sum of the numbers from each server
+//! shows changes that are missing in between.
 //!
 //! Members connect to the master. When it cannot be reached for about a minute, they connect to
 //! the Backup Master, and go back as soon as the master answers. The Backup Master passes changes
@@ -25,7 +26,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::allowed::{normalize_code, valid_name, Allowed};
+use crate::backup;
 use crate::change::Change;
+use crate::clock::{self, Clock};
 use crate::commands::{self, Command};
 use crate::files::{append_line, inbox_text, read_outbox, share_dir, write_inbox};
 use crate::group::{port_of, Group, Peer, Saved};
@@ -80,6 +83,10 @@ struct Ledger {
     ids: HashSet<String>,
     /// Each server's highest number.
     highest: BTreeMap<String, u64>,
+    /// Changes that came after a higher number from the same server.
+    late: HashSet<String>,
+    /// The latest time of all changes that Pesticide can use.
+    newest_time: i64,
     file: Option<PathBuf>,
 }
 
@@ -91,6 +98,8 @@ impl Ledger {
                 ledger.remember(change);
             }
         }
+        // The check sums cover these.
+        ledger.late.clear();
         ledger.file = Some(path);
         ledger
     }
@@ -98,7 +107,11 @@ impl Ledger {
     fn remember(&mut self, change: Change) {
         if self.ids.insert(change.id()) {
             let highest = self.highest.entry(change.server.clone()).or_default();
+            if change.number < *highest {
+                self.late.insert(change.id());
+            }
             *highest = (*highest).max(change.number);
+            self.newest_time = self.newest_time.max(change.time);
             self.entries.push(change);
         }
     }
@@ -121,9 +134,49 @@ impl Ledger {
         self.highest.get(server).copied().unwrap_or(0)
     }
 
-    fn changes_not_from(&self, server: &str) -> Vec<Change> {
-        self.entries.iter().filter(|c| c.server != server).cloned().collect()
+    /// Adds what is missing, saved in one step. Returns how many were added.
+    fn add_missing(&mut self, changes: Vec<Change>) -> io::Result<usize> {
+        let mut new: Vec<Change> = Vec::new();
+        let mut ids = HashSet::new();
+        for change in changes {
+            if !self.ids.contains(&change.id()) && ids.insert(change.id()) {
+                new.push(change);
+            }
+        }
+        if new.is_empty() {
+            return Ok(0);
+        }
+        if let Some(path) = &self.file {
+            let first = self.entries.len() + 1;
+            let lines: Vec<String> = new
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{}\t{}", first + i, c.to_line()))
+                .collect();
+            append_line(path, &lines.join("\n"), true)?;
+        }
+        let count = new.len();
+        new.into_iter().for_each(|c| self.remember(c));
+        Ok(count)
     }
+
+    /// For each server, a sum over the numbers up to `limit(server)`.
+    fn sums(&self, limit: impl Fn(&str) -> u64) -> BTreeMap<String, u64> {
+        let mut sums: BTreeMap<String, u64> = BTreeMap::new();
+        for change in self.entries.iter().filter(|c| c.number <= limit(&c.server)) {
+            let sum = sums.entry(change.server.clone()).or_default();
+            *sum = sum.wrapping_add(scatter(change.number));
+        }
+        sums
+    }
+}
+
+/// Spreads a number over all 64 bits, so that different sets have different sums.
+fn scatter(number: u64) -> u64 {
+    let mut x = number.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }
 
 /// Remembers recent wrong join codes, so a guesser is slowed down.
@@ -156,6 +209,9 @@ struct Node {
     ledger: Mutex<Ledger>,
     allowed: Mutex<Allowed>,
     saved: Mutex<Saved>,
+    clock: Mutex<Clock>,
+    /// How the last backup or restore went.
+    backup_note: Mutex<String>,
     fails: FailLog,
     log: Arc<Log>,
     stop: Arc<AtomicBool>,
@@ -281,6 +337,8 @@ impl Node {
             Command::Promote => self.promote(),
             // The list of allowed servers changes only on the master.
             _ if !self.is_master() => {}
+            Command::Save => self.back_up_now(),
+            Command::Restore(name) => self.restore(&name),
             Command::Add(name) => {
                 // A refused name shows nowhere else, so Arsenal checks it first.
                 if name != self.config.server_id {
@@ -359,17 +417,127 @@ impl Node {
         });
     }
 
+    // ----- the group's time -----
+
+    fn change_clock(&self, change: impl FnOnce(&mut Clock) -> io::Result<bool>) {
+        let (result, offset) = {
+            let mut clock = lock(&self.clock);
+            (change(&mut clock), clock.offset())
+        };
+        match result {
+            Ok(false) => {}
+            Ok(true) if offset == 0 => self.log.info("This server's clock is the same as the group's"),
+            Ok(true) => self.log.warn(&format!(
+                "Clock difference, corrected; This server's clock: {} the group's time",
+                clock::describe(offset)
+            )),
+            Err(err) => self.log.error_once(&format!("Could not save the clock difference; Reason: {err}")),
+        }
+    }
+
+    fn group_time(&self) -> i64 {
+        now_seconds() as i64 + lock(&self.clock).offset()
+    }
+
+    /// Only a server that knows the group's time may tell others.
+    fn send_time(&self, conn: &mut SecureConn) -> io::Result<()> {
+        if self.is_master() || lock(&self.clock).is_known() {
+            conn.send(&format!("CLOCK\t{}", self.group_time()))?;
+        }
+        Ok(())
+    }
+
+    // ----- backups -----
+
+    fn note(&self, problem: bool, text: &str) {
+        if problem {
+            self.log.error_once(text);
+        } else {
+            self.log.info(text);
+        }
+        *lock(&self.backup_note) = format!("{}{text}", if problem { "!" } else { "" });
+    }
+
+    /// Saves all changes. `Ok(false)` when there are none yet.
+    fn back_up(&self) -> io::Result<bool> {
+        let changes = lock(&self.ledger).entries.clone();
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        let name = backup::create(&self.config.folder, &changes)?;
+        self.note(false, &format!("Backup created; Changes: {}", changes.len()));
+        self.log.info(&format!("Backup file; Name: {name}"));
+        Ok(true)
+    }
+
+    fn back_up_now(&self) {
+        match self.back_up() {
+            Ok(true) => {}
+            Ok(false) => self.note(false, "Nothing to back up yet"),
+            Err(err) => self.note(true, &format!("Backup failed; Reason: {err}")),
+        }
+    }
+
+    /// The master creates one backup a day.
+    fn back_up_daily(&self) {
+        if !self.is_master() {
+            return;
+        }
+        let today = chrono::Local::now().date_naive();
+        if backup::list(&self.config.folder).iter().any(|b| b.time.date() == today) {
+            return;
+        }
+        if let Err(err) = self.back_up() {
+            self.note(true, &format!("Backup failed; Reason: {err}"));
+        }
+    }
+
+    /// Adds the changes of a backup that are missing here. Nothing is replaced or deleted, so the
+    /// newest change of each player still wins, and a removed ban stays removed.
+    fn restore(&self, name: &str) {
+        let result = backup::read(&self.config.folder, name).and_then(|changes| {
+            // What is here now can be brought back too.
+            self.back_up()?;
+            let added = lock(&self.ledger).add_missing(changes)?;
+            self.own_changes_too()?;
+            Ok(added)
+        });
+        match result {
+            Ok(0) => self.note(false, "Restored; Nothing was missing"),
+            Ok(added) => self.note(false, &format!("Restored; Changes added: {added}")),
+            Err(err) => self.note(true, &format!("Restore failed; Reason: {err}")),
+        }
+    }
+
+    fn own_marker(&self) -> PathBuf {
+        share_dir(&self.config.folder).join("own_changes_too")
+    }
+
+    /// From now on Pesticide gets this server's own changes back as well, because its own files
+    /// may have been lost. It ignores the ones it still has.
+    fn own_changes_too(&self) -> io::Result<()> {
+        match self.own_marker().exists() {
+            true => Ok(()),
+            false => fs::write(self.own_marker(), ""),
+        }
+    }
+
     // ----- this server's own files -----
 
     /// New changes from Pesticide go into the ledger, and the ledger goes into the inbox.
     fn exchange_files(&self, last_inbox: &mut String) {
         let me = &self.config.server_id;
-        let changes = read_outbox(&self.config.folder, me);
+        // Without the group's time a change could get a wrong date. Pesticide keeps it until then.
+        let is_ready = self.is_master() || lock(&self.clock).is_known();
+        let changes = if is_ready { read_outbox(&self.config.folder, me) } else { Vec::new() };
+        let offset = lock(&self.clock).offset();
+        let own = (!self.own_marker().exists()).then_some(me.as_str());
         let mut new = Vec::new();
         let text = {
             let mut ledger = lock(&self.ledger);
             let known = ledger.highest_number_from(me);
-            for change in changes {
+            for mut change in changes {
+                change.time += offset;
                 // A change that could not be saved is tried again, and so are the ones after it.
                 if change.number <= known {
                     continue;
@@ -383,8 +551,12 @@ impl Node {
                     }
                 }
             }
-            inbox_text(ledger.highest_number_from(me), &ledger.changes_not_from(me))
+            inbox_text(ledger.highest_number_from(me), ledger.entries.iter(), own, offset)
         };
+        let newest = lock(&self.ledger).newest_time;
+        if is_ready {
+            self.change_clock(|clock| clock.follow(newest, now_seconds() as i64));
+        }
         self.log.changes("New on this server", &new);
         if text == *last_inbox {
             return;
@@ -437,6 +609,7 @@ impl Node {
         if !problem.is_empty() {
             info.message = problem.to_string();
         }
+        info.saved = lock(&self.backup_note).clone();
         if let Some(b) = group.backup {
             info.backup = b.name;
             info.backup_address = b.address;
@@ -571,6 +744,8 @@ fn run_node(
         ledger: Mutex::new(open_ledger(&share)),
         allowed: Mutex::new(Allowed::load(&folder)),
         saved: Mutex::new(Saved::load(&folder)),
+        clock: Mutex::new(Clock::load(&folder)),
+        backup_note: Mutex::new(String::new()),
         fails: FailLog::default(),
         log: Arc::clone(log),
         stop: Arc::clone(stop),
@@ -627,6 +802,24 @@ fn start_group(node: &Node) {
     }
 }
 
+/// How long the servers on the list have to connect after the listening has started.
+const EXPECTED_WITHIN: Duration = Duration::from_secs(60);
+
+/// Names each server on the list that has not connected since the listening started. It is
+/// switched off, or something between the two computers blocks the port.
+fn report_missing(node: &Node, port: &str, started: u64) {
+    if !node.is_master() {
+        return;
+    }
+    let servers = lock(&node.allowed).servers.clone();
+    for s in servers.iter().filter(|s| s.last_seen < started) {
+        node.log.warn(&format!(
+            "Not connected since the start; Server: {}; Last address: {}; Check: Is it running, and does the firewall on this computer allow TCP port {port}",
+            s.name, s.address
+        ));
+    }
+}
+
 /// Files, requests, the listener, and the status.
 fn main_loop(
     node: &Arc<Node>,
@@ -639,6 +832,9 @@ fn main_loop(
     let mut last_inbox = String::new();
     let mut last_list = lock(&node.allowed).to_text();
     let mut last_status: Option<(Instant, StatusInfo)> = None;
+    let mut last_backup: Option<Instant> = None;
+    // When the listening started, until the missing servers are reported.
+    let mut listening: Option<(Instant, u64)> = None;
 
     loop {
         if node.stopping() || status.stop_requested() {
@@ -665,6 +861,7 @@ fn main_loop(
                         }
                         node.log.info(&format!("Listening for other servers; Address: {address}"));
                         listener = Some((address, open));
+                        listening = Some((Instant::now(), now_seconds()));
                     }
                     Err(err) => {
                         problem = format!("Could not listen on {address}: {err}");
@@ -696,7 +893,17 @@ fn main_loop(
             }
         }
 
+        if let (Some((at, seconds)), Some((address, _))) = (listening, &listener) {
+            if at.elapsed() >= node.config.timing.failover.max(EXPECTED_WITHIN) {
+                report_missing(node, address.rsplit(':').next().unwrap_or(""), seconds);
+                listening = None;
+            }
+        }
         node.exchange_files(&mut last_inbox);
+        if last_backup.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+            node.back_up_daily();
+            last_backup = Some(Instant::now());
+        }
 
         let info = node.status(&problem);
         if last_status
@@ -716,6 +923,23 @@ fn main_loop(
 const BATCH: usize = 200;
 const READ_LINES: usize = 500;
 const MAX_OPENING: usize = 10_000;
+/// How often a connected server gets the group's time.
+const TIME_EVERY: Duration = Duration::from_secs(60);
+
+/// The changes that were here when the sending began, and what the other side had of them.
+struct Start {
+    count: usize,
+    has: HashMap<String, u64>,
+    /// Servers of which the other side lacks something below its highest number.
+    gaps: HashSet<String>,
+}
+
+impl Start {
+    fn lacks(&self, change: &Change) -> bool {
+        change.number > self.has.get(&change.server).copied().unwrap_or(0)
+            || self.gaps.contains(&change.server)
+    }
+}
 
 /// What the other side has, and how far this side is in its ledger.
 struct Exchange {
@@ -723,6 +947,12 @@ struct Exchange {
     peer: String,
     has: HashMap<String, u64>,
     next: usize,
+    /// For each server, the highest number and the check sum of the other side.
+    sums: HashMap<String, (u64, u64)>,
+    /// How things were when the sending began.
+    start: Option<Start>,
+    /// What came from the other side is not sent back.
+    theirs: HashSet<String>,
     /// Sent, but the other side has not said yet that it saved them.
     sent: Vec<Change>,
     /// Received and saved since the last answer.
@@ -740,6 +970,9 @@ impl Exchange {
             peer: peer.to_string(),
             has: HashMap::new(),
             next: 0,
+            sums: HashMap::new(),
+            start: None,
+            theirs: HashSet::new(),
             sent: Vec::new(),
             received: Vec::new(),
             saved: BTreeMap::new(),
@@ -747,19 +980,33 @@ impl Exchange {
         }
     }
 
-    /// The opening lines: who is the master, and what this side has.
+    /// The opening lines: who is the master, the group's time, and what this side has.
     fn open(node: &Node, conn: &mut SecureConn) -> io::Result<()> {
         if let Some(group) = node.group() {
             conn.send(&format!("GROUP\t{}", group.to_line()))?;
         }
-        let have = lock(&node.ledger).highest.clone();
+        node.send_time(conn)?;
+        let (have, sums) = {
+            let ledger = lock(&node.ledger);
+            (ledger.highest.clone(), ledger.sums(|_| u64::MAX))
+        };
         for (server, number) in have {
             conn.send(&format!("HAVE\t{server}\t{number}"))?;
+            let sum = sums.get(&server).copied().unwrap_or(0);
+            conn.send(&format!("SUM\t{server}\t{number}\t{sum}"))?;
         }
         conn.send("READY")
     }
 
     fn take_have(&mut self, line: &str) {
+        if let Some(rest) = line.strip_prefix("SUM\t") {
+            if let [server, number, sum] = rest.split('\t').collect::<Vec<_>>()[..] {
+                if let (Ok(number), Ok(sum)) = (number.parse(), sum.parse()) {
+                    self.sums.insert(server.to_string(), (number, sum));
+                }
+            }
+            return;
+        }
         let have = line.strip_prefix("HAVE\t").and_then(|r| r.split_once('\t'));
         if let Some((server, number)) = have {
             let number = number.parse().unwrap_or(0);
@@ -773,7 +1020,7 @@ impl Exchange {
         }
     }
 
-    /// Takes a `HAVE` or `CHANGE` line. Other lines are ignored.
+    /// Takes a `HAVE`, `SUM`, or `CHANGE` line. Other lines are ignored.
     fn take(&mut self, node: &Node, line: &str) -> io::Result<()> {
         self.take_have(line);
         if let Some(change) = line.strip_prefix("CHANGE\t").and_then(Change::parse) {
@@ -785,6 +1032,11 @@ impl Exchange {
                 io::Error::new(err.kind(), format!("Could not save a change: {err}"))
             })?;
             if is_new {
+                self.theirs.insert(change.id());
+                if change.server == node.config.server_id {
+                    // Only a server that lost its files gets its own changes from another one.
+                    node.own_changes_too()?;
+                }
                 self.received.push(change);
             }
         }
@@ -806,11 +1058,23 @@ impl Exchange {
         let mut news = Vec::new();
         {
             let ledger = lock(&node.ledger);
+            let has = &self.has;
+            let start = self.start.get_or_insert_with(|| {
+                let sums = &self.sums;
+                let mine = ledger.sums(|server| sums.get(server).map_or(0, |(number, _)| *number));
+                let differs = |(server, sum): &(String, u64)| sums.get(server).is_some_and(|(_, s)| s != sum);
+                let gaps = mine.into_iter().filter(differs).map(|(server, _)| server).collect();
+                Start { count: ledger.entries.len(), has: has.clone(), gaps }
+            });
             while self.next < ledger.entries.len() && news.len() < BATCH {
                 let change = &ledger.entries[self.next];
                 let has = self.has.entry(change.server.clone()).or_default();
-                if change.number > *has {
-                    *has = change.number;
+                let is_missing = match self.next < start.count {
+                    true => start.lacks(change),
+                    false => change.number > *has || ledger.late.contains(&change.id()),
+                };
+                if is_missing && !self.theirs.contains(&change.id()) {
+                    *has = (*has).max(change.number);
                     news.push(change.clone());
                 }
                 self.next += 1;
@@ -987,6 +1251,7 @@ fn stay_connected(
     let _online = Online::new(&node.connected);
     let mut sent_roster = String::new();
     let mut last_check: Option<Instant> = None;
+    let mut last_time = Instant::now();
     while !node.stopping() {
         if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             let listed = {
@@ -1003,6 +1268,10 @@ fn stay_connected(
         }
         if !is_serving() {
             return send_away(node, conn);
+        }
+        if last_time.elapsed() >= TIME_EVERY {
+            node.send_time(&mut conn)?;
+            last_time = Instant::now();
         }
         let group = node.group();
         if group != *sent_group {
@@ -1250,8 +1519,14 @@ fn session(
             last_line = Instant::now();
             let (word, rest) = line.split_once('\t').unwrap_or((&line, ""));
             match word {
+                "CLOCK" => {
+                    if let Some(time) = rest.parse().ok().filter(|t| *t > 1_000_000_000) {
+                        node.change_clock(|clock| clock.compare(time, now_seconds() as i64));
+                    }
+                }
                 "READY" => {
                     *is_open = true;
+                    node.change_clock(Clock::assume_equal);
                     let message = if backup { format!("Using the Backup Master {}", peer.name) } else { String::new() };
                     node.set_link("connected", &message);
                     node.log.forget();
@@ -1989,5 +2264,141 @@ mod tests {
         let o = server("why", "N", Role::Member { master: free.to_string() }, code);
         assert!(wait_for(|| o.info().state == "disconnected"));
         assert!(o.info().message.contains(&format!("port {}", free.port())), "{:?}", o.info());
+    }
+
+    /// A change that Pesticide reports with the time of its own clock.
+    fn time_of(dir: &Path, id: &str) -> i64 {
+        let text = inbox(dir);
+        let line = text.lines().find(|l| l.contains(&format!("; {id};"))).unwrap_or_default();
+        line.split(';').nth(2).and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+    }
+
+    fn write_ledger(dir: &Path, changes: &[Change]) {
+        let text: String = changes.iter().map(|c| format!("1\t{}\n", c.to_line())).collect();
+        fs::write(share_dir(dir).join("ledger.txt"), text).unwrap();
+    }
+
+    #[test]
+    fn changes_missing_in_between_are_filled_in_on_both_sides() {
+        let mut m = master("gaps");
+        let mut n = member("gaps", "N", &m);
+        let o = member("gaps", "O", &m);
+        n.stop();
+        m.stop();
+        let c = |number| ban("X", number, number as i64, "BAN", &format!("player-{number}"));
+        write_ledger(&m.dir, &[c(1), c(4), c(5)]);
+        write_ledger(&n.dir, &[c(2), c(3), c(5)]);
+        m.start();
+        n.start();
+        for number in 1..=5 {
+            let id = format!("X-{number}");
+            assert!(m.sees(&id) && n.sees(&id) && o.sees(&id), "{id}");
+        }
+        // Nothing was stored twice.
+        for s in [&m, &n, &o] {
+            let text = fs::read_to_string(share_dir(&s.dir).join("ledger.txt")).unwrap();
+            assert_eq!(text.lines().count(), 5);
+        }
+    }
+
+    #[test]
+    fn an_old_backup_does_not_bring_back_a_removed_ban() {
+        let mut m = master("restore");
+        let mut n = member("restore", "N", &m);
+        m.report(ban("M", 1, 100, "BAN", "player-a"));
+        n.report(ban("N", 1, 110, "BAN", "player-b"));
+        assert!(m.sees("N-1") && n.sees("M-1"));
+        // Before the day's backup, which has only the first change at most.
+        for old in backup::list(&m.dir) {
+            fs::remove_file(backup::backups_dir(&m.dir).join(old.name)).unwrap();
+        }
+        m.command(Command::Save);
+        assert!(wait_for(|| m.info().saved == "Backup created; Changes: 2"));
+        let name = backup::list(&m.dir)[0].name.clone();
+        n.report(ban("N", 2, 200, "UNBAN", "player-b"));
+        assert!(m.sees("N-2"));
+
+        m.command(Command::Restore(name.clone()));
+        assert!(wait_for(|| m.info().saved == "Restored; Nothing was missing"), "{:?}", m.info());
+        assert!(m.sees("N-2") && !inbox(&m.dir).contains("; N-1;"));
+
+        // Every server loses its changes. The restored ones reach a server that is connected.
+        n.stop();
+        m.stop();
+        for s in [&m, &n] {
+            fs::remove_file(share_dir(&s.dir).join("ledger.txt")).unwrap();
+            fs::remove_file(s.dir.join(INBOX)).unwrap();
+        }
+        m.start();
+        n.start();
+        m.report(ban("M", 3, 300, "BAN", "player-c"));
+        assert!(n.sees("M-3"));
+        m.command(Command::Restore(name));
+        assert!(wait_for(|| m.info().saved == "Restored; Changes added: 2"), "{:?}", m.info());
+        assert!(n.sees("M-1") && m.sees("N-1"));
+        // Pesticide gets this server's own bans back too.
+        assert!(m.sees("M-1") && n.sees("N-1"));
+
+        m.command(Command::Restore("Pesticide_Sharing_Backup_010101_01012020.txt".into()));
+        assert!(wait_for(|| m.info().saved.starts_with("!Restore failed")));
+    }
+
+    #[test]
+    fn only_the_master_creates_a_daily_backup() {
+        let mut m = master("daily");
+        let n = member("daily", "N", &m);
+        m.report(ban("M", 1, 100, "BAN", "player-a"));
+        assert!(n.sees("M-1"));
+        m.stop();
+        let _ = fs::remove_dir_all(backup::backups_dir(&m.dir));
+        m.start();
+        assert!(wait_for(|| backup::list(&m.dir).len() == 1));
+        assert!(backup::list(&n.dir).is_empty());
+        m.stop();
+        m.start();
+        thread::sleep(Duration::from_millis(600));
+        assert_eq!(backup::list(&m.dir).len(), 1);
+    }
+
+    #[test]
+    fn each_pesticide_gets_the_times_of_its_own_clock() {
+        let mut m = master("clock");
+        m.stop();
+        // The master's group is two hours ahead of this computer's clock.
+        fs::write(share_dir(&m.dir).join("clock.txt"), "OFFSET\t7200\n").unwrap();
+        m.start();
+        let n = member("clock", "N", &m);
+        assert!(wait_for(|| Clock::load(&n.dir).offset() >= 7195));
+        assert!((Clock::load(&n.dir).offset() - 7200).abs() < 5);
+        m.report(ban("M", 1, 100, "BAN", "player-a"));
+        assert!(n.sees("M-1"));
+        assert!((time_of(&n.dir, "M-1") - 1_798_000_100).abs() < 5);
+        n.report(ban("N", 1, 200, "UNBAN", "player-a"));
+        assert!(m.sees("N-1"));
+        assert!((time_of(&m.dir, "N-1") - 1_798_000_200).abs() < 5);
+        let text = fs::read_to_string(share_dir(&m.dir).join("ledger.txt")).unwrap();
+        assert!(text.contains("\t1798007300\t"), "{text}");
+        let log = fs::read_to_string(crate::log::file_for_today(&n.dir)).unwrap();
+        assert!(log.contains("Clock difference, corrected"), "{log}");
+    }
+
+    #[test]
+    fn a_master_clock_that_was_ahead_and_is_set_right_does_not_hide_new_changes() {
+        let mut m = master("ahead");
+        let n = member("ahead", "N", &m);
+        m.stop();
+        let now = now_seconds() as i64;
+        let mut old = ban("M", 1, 0, "BAN", "player-a");
+        old.time = now + 7200;
+        write_ledger(&m.dir, &[old]);
+        m.start();
+        // Pesticide skips a ban that is more than one hour ahead of its clock.
+        assert!(n.sees("M-1"));
+        assert!(wait_for(|| time_of(&n.dir, "M-1") <= now_seconds() as i64 + 5));
+        let mut new = ban("N", 1, 0, "UNBAN", "player-a");
+        new.time = now_seconds() as i64 + 6;
+        n.report(new);
+        assert!(m.sees("N-1"));
+        assert!(!inbox(&n.dir).contains("; M-1;"));
     }
 }

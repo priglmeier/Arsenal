@@ -86,7 +86,7 @@ pub struct ShareSettings {
     pub port: String,
     /// Member only: the one-time join code from the master. Used once.
     pub code: String,
-    /// Start was clicked, and not Stop since: the sharing starts with Arsenal.
+    /// The sharing was started once, so it starts with Arsenal from then on.
     pub on: bool,
 }
 
@@ -209,7 +209,8 @@ impl AppSettings {
             fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        fs::write(&path, text).with_context(|| format!("Could not write {}", path.display()))
+        // Through a temporary file, so a crash never leaves half a file.
+        arsenal_share::files::replace_file(&path, &text).with_context(|| format!("Could not write {}", path.display()))
     }
 }
 

@@ -1,7 +1,7 @@
 //! Sharing with other servers: starts and stops it, and reads what it is doing.
 //!
-//! The sharing runs in threads inside Arsenal. It starts with Arsenal when it was on before, and
-//! stops when Arsenal closes. Changes from that time are sent the next time it runs.
+//! The sharing runs in threads inside Arsenal. Once it was set up it always starts with Arsenal,
+//! and it stops when Arsenal closes. Stop lasts until then. Changes from that time are sent the next time it runs.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use arsenal_share::allowed::{self, Allowed};
+use arsenal_share::backup::{self, Backup};
 use arsenal_share::commands::{self, Command as ShareCommand};
-use arsenal_share::group::port_of;
+use arsenal_share::group::{port_of, Saved};
 use arsenal_share::service::{self, Config, Role, Timing};
 use arsenal_share::status::StatusInfo;
 
@@ -24,6 +25,9 @@ const PESTICIDE_DIR: &str = "Pesticide";
 /// How often the status file is read.
 const POLL_EVERY: Duration = Duration::from_millis(1000);
 
+/// How often a start is tried again.
+const RESUME_EVERY: Duration = Duration::from_secs(5);
+
 /// The running sharing, and what the Pesticide tab shows about it.
 #[derive(Default)]
 pub struct ShareControl {
@@ -31,11 +35,18 @@ pub struct ShareControl {
     pub info: Option<StatusInfo>,
     /// The master's list of allowed servers and waiting join codes, as last read.
     pub servers: Allowed,
+    /// The backups in the Pesticide folder, newest first.
+    pub backups: Vec<Backup>,
     last_poll: Option<Instant>,
     /// The thread, and the flag that stops it.
     worker: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     /// The settings and folder it was started with.
     started_with: Option<(ShareSettings, PathBuf)>,
+    /// Stop was clicked, so it does not start by itself until Arsenal starts again.
+    is_held: bool,
+    last_resume: Option<Instant>,
+    /// Why it could not start by itself.
+    pub resume_error: Option<String>,
 }
 
 /// The Pesticide folder: the one chosen in the tab, or `<-profile>/profile/Pesticide` when that
@@ -63,6 +74,7 @@ impl ShareControl {
         self.info = folder
             .and_then(StatusInfo::read)
             .filter(|info| is_running && info.pid == std::process::id() && info.state != "stopped");
+        self.backups = folder.map(backup::list).unwrap_or_default();
         // The file is replaced while it is read now and then; keep the last good copy then.
         if let Some(dir) = folder {
             let path = arsenal_share::files::share_dir(dir).join(allowed::SERVERS_FILE);
@@ -116,6 +128,21 @@ impl ShareControl {
         Ok(())
     }
 
+    pub fn back_up(&mut self, folder: &Path) -> Result<()> {
+        commands::send(folder, &ShareCommand::Save)
+            .context("Could not send the request to the sharing")?;
+        self.last_poll = None;
+        Ok(())
+    }
+
+    /// Adds what is missing from this backup. Newer changes stay.
+    pub fn restore(&mut self, folder: &Path, name: &str) -> Result<()> {
+        commands::send(folder, &ShareCommand::Restore(name.to_string()))
+            .context("Could not send the request to the sharing")?;
+        self.last_poll = None;
+        Ok(())
+    }
+
     /// Turns this Backup Master into the master.
     pub fn promote(&mut self, folder: &Path) -> Result<()> {
         commands::send(folder, &ShareCommand::Promote)
@@ -131,11 +158,44 @@ impl ShareControl {
             .is_some_and(|(stop, thread)| !stop.load(Ordering::Relaxed) && !thread.is_finished())
     }
 
+    /// It should run but does not, and the last try was a few seconds ago.
+    pub fn is_resume_due(&self) -> bool {
+        !self.is_held
+            && !self.is_running()
+            && self.last_resume.is_none_or(|at| at.elapsed() >= RESUME_EVERY)
+    }
+
+    /// Starts the sharing by itself when it was set up before: it was started once, or this
+    /// server is in a group.
+    pub fn resume(&mut self, settings: &ShareSettings, folder: Option<&Path>) {
+        self.last_resume = Some(Instant::now());
+        let is_set_up = settings.on || folder.is_some_and(|f| Saved::load(f).group.is_some());
+        if !is_set_up {
+            return;
+        }
+        let result = match folder {
+            Some(folder) => self.start(settings, folder),
+            None => Err(anyhow::anyhow!("The Pesticide folder was not found")),
+        };
+        let Err(err) = result else {
+            return;
+        };
+        let text = format!("{err:#}");
+        if self.resume_error.as_ref() != Some(&text) {
+            if let Some(folder) = folder.filter(|f| f.is_dir()) {
+                arsenal_share::log::Log::new(folder)
+                    .error(&format!("Sharing did not start by itself; Reason: {text}"));
+            }
+            self.resume_error = Some(text);
+        }
+    }
+
     /// Asks the sharing to stop. It stops within a few seconds.
     pub fn stop(&mut self) {
         if let Some((stop, _)) = &self.worker {
             stop.store(true, Ordering::Relaxed);
         }
+        self.is_held = true;
         self.last_poll = None;
     }
 
@@ -174,6 +234,8 @@ impl ShareControl {
             .context("Could not start the sharing")?;
         self.worker = Some((stop, thread));
         self.started_with = Some((settings.clone(), folder.to_path_buf()));
+        self.is_held = false;
+        self.resume_error = None;
         self.last_poll = None;
         Ok(())
     }
@@ -348,6 +410,46 @@ mod tests {
         control.close();
         assert_eq!(StatusInfo::read(&dir).unwrap().state, "stopped");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn it_starts_by_itself_as_soon_as_it_can() {
+        let root = temp_dir("resume");
+        let dir = root.join("Pesticide");
+        let mut s = settings(ShareRole::Master);
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        s.listen = "127.0.0.1".into();
+        s.port = free.to_string();
+        let try_now = |control: &mut ShareControl, s: &ShareSettings| {
+            control.last_resume = None;
+            if control.is_resume_due() {
+                control.resume(s, Some(&dir));
+            }
+            control.is_running()
+        };
+        // It was never set up.
+        let mut control = ShareControl::default();
+        assert!(!try_now(&mut control, &s) && control.resume_error.is_none());
+        // The folder is not there yet, and later it is.
+        s.on = true;
+        assert!(!try_now(&mut control, &s) && control.resume_error.is_some());
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(try_now(&mut control, &s) && control.resume_error.is_none());
+        for _ in 0..100 {
+            if Saved::load(&dir).group.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Stop lasts until Arsenal starts again. The settings have lost that it was on.
+        control.stop();
+        assert!(!try_now(&mut control, &s));
+        control.close();
+        s.on = false;
+        let mut control = ShareControl::default();
+        assert!(try_now(&mut control, &s));
+        control.close();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

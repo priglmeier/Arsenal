@@ -94,9 +94,21 @@ fn pesticide_accepts(change: &Change) -> bool {
 
 /// The inbox text without its `Version` line: the highest outbox number that is saved, then the
 /// newest ban or un-ban of each player. Pesticide does not read other types yet.
-pub fn inbox_text(confirmed: u64, changes: &[Change]) -> String {
+///
+/// A player whose newest change is from this server, `own`, is left out, because Pesticide has it
+/// already. `offset` is the group's time minus this server's time.
+pub fn inbox_text<'a>(
+    confirmed: u64,
+    changes: impl Iterator<Item = &'a Change>,
+    own: Option<&str>,
+    offset: i64,
+) -> String {
     let mut out = format!("Received; {confirmed}\n");
-    for change in resolve_bans(changes.iter().filter(|c| pesticide_accepts(c))) {
+    for mut change in resolve_bans(changes.filter(|c| pesticide_accepts(c))) {
+        change.time -= offset;
+        if own == Some(change.server.as_str()) || !pesticide_accepts(&change) {
+            continue;
+        }
         let kind = if change.kind == "BAN" { TYPE_BAN } else { TYPE_UNBAN };
         out.push_str(&format!(
             "{kind}; {}; {}; {}; {}; {}; {}; {}\n",
@@ -275,13 +287,29 @@ mod tests {
             named,
         ];
         assert_eq!(
-            inbox_text(7, &changes),
+            inbox_text(7, changes.iter(), None, 0),
             format!(
                 "Received; 7\n\
                  Un-ban; B-1; 1798000200; {P1}; N; A; R; B\n\
                  Ban; Server2-17; 1798040900; {P2}; Semi,colon; A; ; Server2\n"
             )
         );
+    }
+
+    #[test]
+    fn the_inbox_has_this_servers_time_and_not_its_own_changes() {
+        let changes = vec![
+            ban("A", 1, 1_798_000_100, "BAN", P1),
+            ban("Me", 1, 1_798_000_200, "UNBAN", P1),
+            ban("Me", 2, 1_798_000_100, "BAN", P2),
+            ban("A", 2, 1_798_000_200, "UNBAN", P2),
+        ];
+        // The older ban of A is not given either, because the own un-ban is newer.
+        assert_eq!(
+            inbox_text(2, changes.iter(), Some("Me"), 100),
+            format!("Received; 2\nUn-ban; A-2; 1798000100; {P2}; N; A; R; A\n")
+        );
+        assert_eq!(inbox_text(2, changes.iter(), None, 0).lines().count(), 3);
     }
 
     #[test]
