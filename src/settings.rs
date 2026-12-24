@@ -84,6 +84,8 @@ pub struct ShareSettings {
     pub master: String,
     /// Member only: the one-time join code from the master. Used once.
     pub code: String,
+    /// Start was clicked, and not Stop since: the sharing starts with Arsenal.
+    pub on: bool,
 }
 
 impl Default for ShareSettings {
@@ -95,6 +97,7 @@ impl Default for ShareSettings {
             listen: "0.0.0.0:7420".to_string(),
             master: String::new(),
             code: String::new(),
+            on: false,
         }
     }
 }

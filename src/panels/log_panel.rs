@@ -83,6 +83,14 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
                 }
             },
         },
+        None if view == LogView::Pesticide => match state.sharing_log.path() {
+            Some(path) => {
+                ui.weak(path.display().to_string());
+            }
+            None => {
+                ui.weak("Pesticide folder not set. Set it on the Pesticide tab.");
+            }
+        },
         None => {
             ui.weak("Arsenal's own messages and anything the server prints to its console pipe.");
         }
@@ -91,6 +99,7 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
 
     let source = match view.file_index() {
         Some(index) => state.logfiles.lines(index),
+        None if view == LogView::Pesticide => state.sharing_log.lines(),
         None => &state.server.log,
     };
 
@@ -160,6 +169,7 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     if clear {
         match view.file_index() {
             Some(index) => state.logfiles.clear(index),
+            None if view == LogView::Pesticide => state.sharing_log.clear(),
             None => state.server.clear_log(),
         }
     }

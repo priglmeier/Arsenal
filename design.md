@@ -18,7 +18,7 @@ Arsenal is a desktop launcher for an Arma Reforger dedicated server on Windows a
 - **Never the word "make"** in app text. Use "create" or a plainer verb.
 - **Function over decoration.** No extra buttons, icons, or panels.
 - **One setting in one place.** The same value is never set in two places.
-- **The server comes first.** The game server and the sharing service keep running when Arsenal closes or crashes.
+- **One program.** Everything is in `arsenal`. A second program or a system service is agreed on first.
 - **Independent of Pesticide.** Arsenal works without the mod, and the mod works without Arsenal.
 - **Nothing is lost.** Unknown values in a config file are kept when it is saved.
 - **No copied code** from other projects. Open-source libraries are fine.
@@ -80,12 +80,14 @@ Arsenal is a desktop launcher for an Arma Reforger dedicated server on Windows a
 - Green is good, yellow is a warning, and red is an error or a critical level.
 - Colors come from `src/theme.rs`, never from a single panel.
 
-## 5. The Sharing Service
+## 5. Sharing
 
-- `arsenal-share` is its own program. Arsenal talks to it only through files in the `Share` folder.
+- The sharing runs inside Arsenal. It starts with Arsenal when it was on before, and stops when Arsenal closes. Changes from that time are sent later.
+- The sharing log has every connection, each change sent and received, and every error. Log › Pesticide shows it.
 - The Pesticide files follow Pesticide's `Sharing_File_Format.md`. The Pesticide project owns that format.
 - All traffic between servers is encrypted. Private keys never leave their computer.
 - Join codes and keys are never written to a log.
+- Every value that is typed has a visible way to use it: Join for a code, and Apply Changes for changed settings. A refusal is shown next to its button.
 - There is only one master. The highest promotion number wins.
 
 ## 6. Command Line

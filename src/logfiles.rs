@@ -227,6 +227,57 @@ fn active_dir(root: &Path) -> Option<PathBuf> {
         .map(|(_, dir)| dir)
 }
 
+/// Follows the sharing log, which has a new file each day.
+#[derive(Default)]
+pub struct DailyLog {
+    folder: Option<PathBuf>,
+    path: Option<PathBuf>,
+    tail: Tail,
+    last_poll: Option<Instant>,
+}
+
+impl DailyLog {
+    pub fn is_due(&self) -> bool {
+        self.last_poll.map_or(true, |t| t.elapsed() >= POLL_EVERY)
+    }
+
+    pub fn poll(&mut self, folder: Option<PathBuf>) {
+        self.last_poll = Some(Instant::now());
+        if folder != self.folder {
+            self.tail.reset();
+            self.path = None;
+            self.folder = folder;
+        }
+        let Some(folder) = &self.folder else {
+            return;
+        };
+        let today = arsenal_share::log::file_for_today(folder);
+        let first_time = self.path.is_none();
+        if self.path.as_ref() != Some(&today) {
+            // After midnight: the rest of yesterday's file, then today's from its start.
+            if let Some(yesterday) = self.path.replace(today.clone()) {
+                self.tail.read_new(&yesterday, false);
+                self.tail.pos = 0;
+                self.tail.partial.clear();
+            }
+        }
+        self.tail.read_new(&today, first_time);
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn lines(&self) -> &VecDeque<LogLine> {
+        &self.tail.lines
+    }
+
+    /// Empties the view, not the file.
+    pub fn clear(&mut self) {
+        self.tail.lines.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

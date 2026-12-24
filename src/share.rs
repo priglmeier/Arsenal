@@ -1,24 +1,22 @@
-//! Starts, stops, and watches the sharing service (`arsenal-share`).
+//! Sharing with other servers: starts and stops it, and reads what it is doing.
 //!
-//! The service is a separate program. Arsenal starts it detached, so closing or crashing
-//! Arsenal never stops it, and a later Arsenal finds it again by reading its status file.
+//! The sharing runs in threads inside Arsenal. It starts with Arsenal when it was on before, and
+//! stops when Arsenal closes. Changes from that time are sent the next time it runs.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use arsenal_share::allowed::{self, Allowed};
 use arsenal_share::commands::{self, Command as ShareCommand};
 use arsenal_share::group::port_of;
-use arsenal_share::status::{self, StatusInfo};
+use arsenal_share::service::{self, Config, Role, Timing};
+use arsenal_share::status::StatusInfo;
 
 use crate::settings::{ShareRole, ShareSettings};
-
-#[cfg(windows)]
-const SERVICE_EXE: &str = "arsenal-share.exe";
-#[cfg(not(windows))]
-const SERVICE_EXE: &str = "arsenal-share";
 
 /// The folder in `<-profile>/profile` where Pesticide keeps its files.
 const PESTICIDE_DIR: &str = "Pesticide";
@@ -26,14 +24,18 @@ const PESTICIDE_DIR: &str = "Pesticide";
 /// How often the status file is read.
 const POLL_EVERY: Duration = Duration::from_millis(1000);
 
-/// What the Pesticide tab shows about the service.
+/// The running sharing, and what the Pesticide tab shows about it.
 #[derive(Default)]
 pub struct ShareControl {
-    /// The latest status from the service, when it is running.
+    /// The latest status, while the sharing runs.
     pub info: Option<StatusInfo>,
     /// The master's list of allowed servers and waiting join codes, as last read.
     pub servers: Allowed,
     last_poll: Option<Instant>,
+    /// The thread, and the flag that stops it.
+    worker: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+    /// The settings and folder it was started with.
+    started_with: Option<(ShareSettings, PathBuf)>,
 }
 
 /// The Pesticide folder: the one chosen in the tab, or `<-profile>/profile/Pesticide` when that
@@ -48,8 +50,7 @@ pub fn effective_folder(settings: &ShareSettings, profile_arg: Option<&Path>) ->
 }
 
 impl ShareControl {
-    /// Reads the status file, at most once a second. A service that has not updated its status
-    /// lately counts as not running.
+    /// Reads the status file, at most once a second.
     pub fn poll(&mut self, folder: Option<&Path>) {
         if self
             .last_poll
@@ -58,9 +59,10 @@ impl ShareControl {
             return;
         }
         self.last_poll = Some(Instant::now());
+        let is_running = self.is_running();
         self.info = folder
             .and_then(StatusInfo::read)
-            .filter(|info| info.is_fresh() && info.state != "stopped" && info.state != "error");
+            .filter(|info| is_running && info.pid == std::process::id() && info.state != "stopped");
         // The file is replaced while it is read now and then; keep the last good copy then.
         if let Some(dir) = folder {
             let path = arsenal_share::files::share_dir(dir).join(allowed::SERVERS_FILE);
@@ -73,6 +75,9 @@ impl ShareControl {
     /// Asks the master service to create a one-time join code for a new server.
     pub fn add_server(&mut self, folder: &Path, name: &str) -> Result<()> {
         let name = name.trim();
+        if name.contains(['.', ':']) {
+            bail!("Enter the other server's name, not its address");
+        }
         if !allowed::valid_name(name) {
             bail!("A server name may use letters, digits, dashes, and underscores");
         }
@@ -80,7 +85,7 @@ impl ShareControl {
             bail!("{name} is already on the list");
         }
         commands::send(folder, &ShareCommand::Add(name.to_string()))
-            .context("Could not send the request to the service")?;
+            .context("Could not send the request to the sharing")?;
         self.last_poll = None;
         Ok(())
     }
@@ -88,7 +93,7 @@ impl ShareControl {
     /// Takes a server off the list, or cancels its waiting join code.
     pub fn remove_server(&mut self, folder: &Path, name: &str) -> Result<()> {
         commands::send(folder, &ShareCommand::Remove(name.to_string()))
-            .context("Could not send the request to the service")?;
+            .context("Could not send the request to the sharing")?;
         self.last_poll = None;
         Ok(())
     }
@@ -99,14 +104,14 @@ impl ShareControl {
             bail!("Enter an address with a port, such as 192.168.1.11:7420");
         }
         commands::send(folder, &ShareCommand::Backup(name.to_string(), address.trim().to_string()))
-            .context("Could not send the request to the service")?;
+            .context("Could not send the request to the sharing")?;
         self.last_poll = None;
         Ok(())
     }
 
     pub fn clear_backup(&mut self, folder: &Path) -> Result<()> {
         commands::send(folder, &ShareCommand::NoBackup)
-            .context("Could not send the request to the service")?;
+            .context("Could not send the request to the sharing")?;
         self.last_poll = None;
         Ok(())
     }
@@ -114,110 +119,120 @@ impl ShareControl {
     /// Turns this Backup Master into the master.
     pub fn promote(&mut self, folder: &Path) -> Result<()> {
         commands::send(folder, &ShareCommand::Promote)
-            .context("Could not send the request to the service")?;
+            .context("Could not send the request to the sharing")?;
         self.last_poll = None;
         Ok(())
     }
 
+    /// True until it was asked to stop, also while it tries again after an error.
     pub fn is_running(&self) -> bool {
-        self.info.is_some()
+        self.worker
+            .as_ref()
+            .is_some_and(|(stop, thread)| !stop.load(Ordering::Relaxed) && !thread.is_finished())
     }
 
-    /// Asks the service to stop. It stops within a second or two.
-    pub fn stop(&mut self, folder: &Path) -> Result<()> {
-        status::request_stop(folder).context("Could not ask the service to stop")?;
+    /// Asks the sharing to stop. It stops within a few seconds.
+    pub fn stop(&mut self) {
+        if let Some((stop, _)) = &self.worker {
+            stop.store(true, Ordering::Relaxed);
+        }
         self.last_poll = None;
-        Ok(())
     }
 
-    /// Starts the service for these settings.
+    /// Stops the sharing when Arsenal closes, and waits a moment so that it can finish.
+    pub fn close(&mut self) {
+        self.stop();
+        if let Some((_, thread)) = self.worker.take() {
+            let started = Instant::now();
+            while !thread.is_finished() && started.elapsed() < Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// Starts the sharing with these settings.
     pub fn start(&mut self, settings: &ShareSettings, folder: &Path) -> Result<()> {
         if !folder.is_dir() {
             bail!("The Pesticide folder does not exist: {}", folder.display());
         }
-        let args = service_args(settings, folder)?;
-        let exe = service_exe()?;
-        let mut command = Command::new(&exe);
-        command
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        detach(&mut command);
-        command
-            .spawn()
-            .with_context(|| format!("Could not start {}", exe.display()))?;
+        if self.is_running() {
+            return Ok(());
+        }
+        let config = share_config(settings, folder)?;
+        let before = self.worker.take();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("sharing".into())
+            .spawn(move || {
+                // One that was just asked to stop finishes first.
+                if let Some((_, thread)) = before {
+                    let _ = thread.join();
+                }
+                service::keep_running(config, flag);
+            })
+            .context("Could not start the sharing")?;
+        self.worker = Some((stop, thread));
+        self.started_with = Some((settings.clone(), folder.to_path_buf()));
         self.last_poll = None;
         Ok(())
     }
-}
 
-/// The service program sits next to Arsenal.
-fn service_exe() -> Result<PathBuf> {
-    let me = std::env::current_exe().context("Could not find the Arsenal program")?;
-    let exe = me
-        .parent()
-        .map(|dir| dir.join(SERVICE_EXE))
-        .filter(|path| path.is_file());
-    match exe {
-        Some(path) => Ok(path),
-        None => bail!("{SERVICE_EXE} was not found next to Arsenal"),
+    /// Starts again with these settings. Nothing stops when they are not complete.
+    pub fn restart(&mut self, settings: &ShareSettings, folder: &Path) -> Result<()> {
+        share_config(settings, folder)?;
+        self.stop();
+        self.start(settings, folder)
+    }
+
+    /// It runs, but with other settings than these. The join code has its own button.
+    pub fn is_outdated(&self, settings: &ShareSettings, folder: Option<&Path>) -> bool {
+        let Some((old, old_folder)) = self.started_with.as_ref().filter(|_| self.is_running()) else {
+            return false;
+        };
+        let address = |s: &ShareSettings| match s.role {
+            ShareRole::Master => s.listen.trim().to_string(),
+            ShareRole::Member => s.master.trim().to_string(),
+        };
+        Some(old_folder.as_path()) != folder
+            || old.server_id.trim() != settings.server_id.trim()
+            || old.role != settings.role
+            || address(old) != address(settings)
     }
 }
 
-/// The command line for the service, using the long option names.
-pub fn service_args(settings: &ShareSettings, folder: &Path) -> Result<Vec<String>> {
+/// Checks the settings and turns them into what the sharing needs.
+fn share_config(settings: &ShareSettings, folder: &Path) -> Result<Config> {
     let id = settings.server_id.trim();
     if id.is_empty() {
         bail!("Enter a name for this server first");
     }
-    if id.contains(char::is_whitespace) {
-        bail!("The server name cannot contain spaces");
+    if !allowed::valid_name(id) {
+        bail!("The server name may use letters, digits, dashes, and underscores, but no spaces");
     }
-    let mut args = vec![
-        "--folder".to_string(),
-        folder.display().to_string(),
-        "--server-id".to_string(),
-        id.to_string(),
-    ];
-    match settings.role {
+    let (role, join_code) = match settings.role {
         ShareRole::Master => {
             let listen = settings.listen.trim();
             if listen.is_empty() {
                 bail!("Enter the address to listen on first");
             }
-            args.extend(["--role".into(), "master".into(), "--listen".into(), listen.into()]);
+            (Role::Master { listen: listen.to_string() }, String::new())
         }
         ShareRole::Member => {
             let master = settings.master.trim();
             if master.is_empty() {
                 bail!("Enter the master's address first");
             }
-            args.extend(["--role".into(), "member".into(), "--master".into(), master.into()]);
-            let code = settings.code.trim();
-            if !code.is_empty() {
-                args.extend(["--code".into(), code.into()]);
-            }
+            (Role::Member { master: master.to_string() }, settings.code.trim().to_string())
         }
-    }
-    Ok(args)
-}
-
-/// Keeps the service running after Arsenal closes and hides its window on Windows.
-#[cfg(windows)]
-fn detach(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-}
-
-/// Puts the service in its own process group, so a Ctrl+C in Arsenal's terminal does not reach it.
-#[cfg(not(windows))]
-fn detach(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
+    };
+    Ok(Config {
+        folder: folder.to_path_buf(),
+        server_id: id.to_string(),
+        role,
+        join_code,
+        timing: Timing::default(),
+    })
 }
 
 #[cfg(test)]
@@ -232,6 +247,7 @@ mod tests {
             listen: "0.0.0.0:7420".into(),
             master: "192.168.1.10:7420".into(),
             code: "K7QM-4XNP-R2TB".into(),
+            on: false,
         }
     }
 
@@ -270,14 +286,55 @@ mod tests {
     #[test]
     fn the_master_and_member_get_their_own_options() {
         let folder = Path::new("/p");
-        let master = service_args(&settings(ShareRole::Master), folder).unwrap();
-        assert!(master.windows(2).any(|w| w == ["--listen", "0.0.0.0:7420"]));
-        assert!(!master.contains(&"--master".to_string()));
-        let member = service_args(&settings(ShareRole::Member), folder).unwrap();
-        assert!(member.windows(2).any(|w| w == ["--master", "192.168.1.10:7420"]));
-        assert!(member.windows(2).any(|w| w == ["--code", "K7QM-4XNP-R2TB"]));
-        assert!(!master.contains(&"--code".to_string()));
-        assert!(!member.contains(&"--listen".to_string()));
+        let master = share_config(&settings(ShareRole::Master), folder).unwrap();
+        assert!(matches!(master.role, Role::Master { listen } if listen == "0.0.0.0:7420"));
+        assert!(master.join_code.is_empty());
+        let member = share_config(&settings(ShareRole::Member), folder).unwrap();
+        assert!(matches!(member.role, Role::Member { master } if master == "192.168.1.10:7420"));
+        assert_eq!(member.join_code, "K7QM-4XNP-R2TB");
+    }
+
+    #[test]
+    fn it_runs_inside_arsenal_and_stops_with_it() {
+        let dir = temp_dir("inside");
+        let mut s = settings(ShareRole::Master);
+        s.listen = "127.0.0.1:0".into();
+        let mut control = ShareControl::default();
+        control.start(&s, &dir).unwrap();
+        let wait = |control: &mut ShareControl| {
+            for _ in 0..100 {
+                control.last_poll = None;
+                control.poll(Some(&dir));
+                if control.info.as_ref().is_some_and(|i| i.state == "listening") {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(wait(&mut control));
+        // Stop and Start right after each other.
+        control.stop();
+        assert!(!control.is_running());
+        control.start(&s, &dir).unwrap();
+        assert!(wait(&mut control));
+        // Changed settings are noticed, and used after a restart.
+        assert!(!control.is_outdated(&s, Some(&dir)));
+        s.server_id = "MSTP-2".into();
+        assert!(control.is_outdated(&s, Some(&dir)));
+        control.restart(&s, &dir).unwrap();
+        assert!(!control.is_outdated(&s, Some(&dir)));
+        assert!(wait(&mut control));
+        control.close();
+        assert_eq!(StatusInfo::read(&dir).unwrap().state, "stopped");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_address_in_place_of_a_name_is_refused_with_a_clear_message() {
+        let mut control = ShareControl::default();
+        let err = control.add_server(Path::new("/p"), "192.168.1.236:7420").unwrap_err();
+        assert!(err.to_string().contains("name, not its address"));
     }
 
     #[test]
@@ -285,13 +342,13 @@ mod tests {
         let folder = Path::new("/p");
         let mut s = settings(ShareRole::Member);
         s.server_id.clear();
-        assert!(service_args(&s, folder).unwrap_err().to_string().contains("name"));
+        assert!(share_config(&s, folder).unwrap_err().to_string().contains("name"));
         let mut s = settings(ShareRole::Member);
         s.master.clear();
-        assert!(service_args(&s, folder).unwrap_err().to_string().contains("master"));
+        assert!(share_config(&s, folder).unwrap_err().to_string().contains("master"));
         let mut s = settings(ShareRole::Master);
         s.server_id = "has space".into();
-        assert!(service_args(&s, folder).is_err());
+        assert!(share_config(&s, folder).is_err());
     }
 
     #[test]

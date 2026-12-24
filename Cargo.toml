@@ -8,11 +8,9 @@ readme = "README.md"
 
 [workspace]
 members = ["share"]
-# A plain "cargo build" builds Arsenal and the sharing service (arsenal-share) together.
-default-members = [".", "share"]
 
 [dependencies]
-# Reads the sharing service's status file. The service itself is the separate arsenal-share program.
+# Shares Pesticide's bans with other servers. It is a library and runs inside Arsenal.
 arsenal-share = { path = "share" }
 
 # GUI. egui_dock 0.12 is the release that matches egui 0.27.

@@ -1,4 +1,4 @@
-//! The Pesticide tab: the Pesticide folder, this server's sharing settings, and the service.
+//! The Pesticide tab: the Pesticide folder, this server's sharing settings, and the sharing.
 
 use std::path::Path;
 
@@ -13,6 +13,14 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     let folder = share::effective_folder(&state.settings.share, profile.as_deref());
     state.share.poll(folder.as_deref());
 
+    // A code works once. It is not needed any more when the server is connected.
+    let is_member = state.share.info.as_ref().is_some_and(|i| i.state == "connected");
+    if is_member && !state.settings.share.code.is_empty() {
+        state.settings.share.code.clear();
+        state.persist_settings();
+    }
+
+    let mut join = false;
     let mut changed = false;
     ui.strong("This Server");
     Grid::new("pesticide_this_server")
@@ -84,13 +92,19 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
                         .changed();
                     ui.end_row();
                     ui.label("Join Code");
-                    changed |= ui
-                        .add(
+                    ui.horizontal(|ui| {
+                        let code = ui.add(
                             TextEdit::singleline(&mut s.code)
                                 .hint_text("K7QM-4XNP-R2TB")
                                 .desired_width(160.0),
-                        )
-                        .changed();
+                        );
+                        changed |= code.changed();
+                        let entered =
+                            code.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let can_join = !s.code.trim().is_empty() && folder.is_some();
+                        let button = ui.add_enabled(can_join, egui::Button::new("Join"));
+                        join = can_join && (entered || button.clicked());
+                    });
                 }
             }
             ui.end_row();
@@ -99,14 +113,24 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
         state.persist_settings();
     }
 
+    if join {
+        start(state, ui, folder.as_deref(), "Joining");
+    }
+
     ui.add_space(10.0);
-    ui.strong("Service");
+    ui.strong("Sharing");
     let running = state.share.is_running();
+    let dark = ui.visuals().dark_mode;
     let (text, color) = match &state.share.info {
-        Some(info) => (
-            format!("{} ({})", describe(&info.state), role_name(&info.role)),
-            crate::theme::ok_color(ui.visuals().dark_mode),
-        ),
+        Some(info) if info.state == "error" => ("Error".to_string(), ui.visuals().error_fg_color),
+        Some(info) => {
+            let color = match info.state.as_str() {
+                "connected" | "listening" => crate::theme::ok_color(dark),
+                _ => ui.visuals().warn_fg_color,
+            };
+            (format!("{} ({})", describe(&info.state), role_name(&info.role)), color)
+        }
+        None if running => ("Starting".to_string(), ui.visuals().warn_fg_color),
         None => ("Not Running".to_string(), ui.visuals().weak_text_color()),
     };
     ui.horizontal(|ui| {
@@ -128,25 +152,33 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let can_start = !running && folder.is_some();
         if ui.add_enabled(can_start, egui::Button::new("Start")).clicked() {
-            if let Some(dir) = &folder {
-                match state.share.start(&state.settings.share, dir) {
-                    Ok(()) => state.set_status("Sharing service started", false),
-                    Err(err) => state.set_status(format!("{err:#}"), true),
-                }
-            }
+            start(state, ui, folder.as_deref(), "Sharing started");
         }
         if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
-            if let Some(dir) = &folder {
-                match state.share.stop(dir) {
-                    Ok(()) => state.set_status("Asked the sharing service to stop", false),
-                    Err(err) => state.set_status(format!("{err:#}"), true),
-                }
-            }
+            state.share.stop();
+            state.settings.share.on = false;
+            state.persist_settings();
+            state.set_status("Sharing stopped", false);
+            ui.data_mut(|d| d.remove::<String>(start_error_id()));
+        }
+        // Changed settings are used only after this.
+        if state.share.is_outdated(&state.settings.share, folder.as_deref())
+            && ui.button("Apply Changes").clicked()
+        {
+            start(state, ui, folder.as_deref(), "Changes applied");
+        }
+        if let Some(error) = ui.data(|d| d.get_temp::<String>(start_error_id())) {
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
     });
 
-    // After a promotion the role of the running service counts, not the one in the settings.
-    let role = state.share.info.as_ref().map(|info| info.role.clone());
+    // After a promotion the role of the running sharing counts, not the one in the settings.
+    let role = state
+        .share
+        .info
+        .as_ref()
+        .map(|info| info.role.clone())
+        .filter(|role| !role.is_empty());
     if role.as_deref() == Some("backup") {
         ui.add_space(6.0);
         promote(state, ui, folder.as_deref());
@@ -158,6 +190,29 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     if is_master {
         ui.add_space(10.0);
         allowed_servers(state, ui, folder.as_deref(), running);
+    }
+}
+
+/// Why Start, Join, or Apply Changes did not work. It is shown next to the buttons.
+fn start_error_id() -> egui::Id {
+    egui::Id::new("pesticide_start_error")
+}
+
+/// Starts the sharing, or starts it again with the current settings.
+fn start(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, done: &str) {
+    let Some(dir) = folder else {
+        return;
+    };
+    match state.share.restart(&state.settings.share, dir) {
+        Ok(()) => {
+            state.settings.share.on = true;
+            state.persist_settings();
+            state.set_status(done, false);
+            ui.data_mut(|d| d.remove::<String>(start_error_id()));
+        }
+        Err(err) => ui.data_mut(|d| {
+            d.insert_temp(start_error_id(), format!("{err:#}"));
+        }),
     }
 }
 
@@ -292,12 +347,15 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
 
     let id = egui::Id::new("pesticide_new_server");
     let mut name: String = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
+    // Why the last name was refused, next to the box until the text is changed.
+    let error_id = egui::Id::new("pesticide_new_server_error");
+    let mut error: String = ui.data_mut(|d| d.get_temp::<String>(error_id).unwrap_or_default());
     ui.horizontal(|ui| {
-        ui.add(
-            TextEdit::singleline(&mut name)
-                .hint_text("Server Name")
-                .desired_width(160.0),
-        );
+        ui.label("Server Name");
+        let edit = ui.add(TextEdit::singleline(&mut name).desired_width(160.0));
+        if edit.changed() {
+            error.clear();
+        }
         if ui
             .add_enabled(running && folder.is_some(), egui::Button::new("Add Server"))
             .clicked()
@@ -306,13 +364,18 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
                 match state.share.add_server(dir, &name) {
                     Ok(()) => {
                         name.clear();
+                        error.clear();
                         state.set_status("Join code requested", false);
                     }
-                    Err(err) => state.set_status(format!("{err:#}"), true),
+                    Err(err) => error = format!("{err:#}"),
                 }
             }
         }
+        if !error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &error);
+        }
     });
+    ui.data_mut(|d| d.insert_temp(error_id, error));
     ui.data_mut(|d| d.insert_temp(id, name));
 
     if let (true, Some(dir)) = (clear_backup, folder) {

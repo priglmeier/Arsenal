@@ -300,6 +300,10 @@ impl Incoming {
 }
 
 impl Pending {
+    pub fn address(&self) -> String {
+        self.wire.stream.peer_addr().map_or(String::new(), |a| a.ip().to_string())
+    }
+
     /// The name a joining server gives itself.
     pub fn name(&self) -> &str {
         self.hello.strip_prefix(HELLO_JOIN).unwrap_or("")

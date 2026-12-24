@@ -233,6 +233,7 @@ dependencies = [
 name = "arsenal-share"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "snow",
 ]
 

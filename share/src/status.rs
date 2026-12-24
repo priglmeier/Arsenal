@@ -33,7 +33,7 @@ impl Status {
     /// Writes the status. The process and the time are filled in here.
     pub fn write(&self, info: &StatusInfo) {
         let text = format!(
-            "state={}\nrole={}\nserver={}\npid={}\nupdated={}\nmessage={}\nmaster={}\nbackup={}\nbackup_address={}\n",
+            "state={}\nrole={}\nserver={}\npid={}\nupdated={}\nmessage={}\nmaster={}\nbackup={}\nbackup_address={}\nprogram=arsenal\n",
             info.state,
             info.role,
             info.server,
@@ -73,6 +73,8 @@ pub struct StatusInfo {
     pub master: String,
     pub backup: String,
     pub backup_address: String,
+    /// False for the separate program that did the sharing before it was built into Arsenal.
+    pub in_arsenal: bool,
 }
 
 impl StatusInfo {
@@ -94,10 +96,18 @@ impl StatusInfo {
                 "master" => info.master = value.to_string(),
                 "backup" => info.backup = value.to_string(),
                 "backup_address" => info.backup_address = value.to_string(),
+                "program" => info.in_arsenal = value == "arsenal",
                 _ => {}
             }
         }
         Some(info)
+    }
+
+    /// Another process is sharing this folder right now.
+    pub fn is_elsewhere(&self) -> bool {
+        self.pid != std::process::id()
+            && self.is_fresh()
+            && !matches!(self.state.as_str(), "stopped" | "error")
     }
 
     pub fn is_fresh(&self) -> bool {

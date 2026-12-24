@@ -10,6 +10,7 @@ pub mod commands;
 pub mod files;
 pub mod group;
 pub mod identity;
+pub mod log;
 pub mod net;
 pub mod random;
 pub mod service;

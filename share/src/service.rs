@@ -1,4 +1,5 @@
-//! The service: one program for the master, the Backup Master, and the members.
+//! The service: the same code for the master, the Backup Master, and the members. It runs in its
+//! own threads inside Arsenal, and stops when Arsenal closes.
 //!
 //! Every server keeps a ledger with all changes it knows, its own included. Two servers that
 //! connect first tell each other how far they are, then each sends what the other one lacks. So
@@ -29,8 +30,9 @@ use crate::commands::{self, Command};
 use crate::files::{append_line, inbox_text, read_outbox, share_dir, write_inbox};
 use crate::group::{port_of, Group, Peer, Saved};
 use crate::identity::Identity;
+use crate::log::Log;
 use crate::net::{Incoming, Pending, SecureConn, BAD_CODE};
-use crate::status::{now_seconds, Status, StatusInfo};
+use crate::status::{self, now_seconds, Status, StatusInfo};
 
 /// The role from the settings. It decides only until there is a group record.
 #[derive(Clone, Debug)]
@@ -155,7 +157,10 @@ struct Node {
     allowed: Mutex<Allowed>,
     saved: Mutex<Saved>,
     fails: FailLog,
+    log: Arc<Log>,
     stop: Arc<AtomicBool>,
+    /// Set when this run is over, whatever the reason.
+    ended: AtomicBool,
     /// The state and message of the connection to the master or Backup Master.
     link: Mutex<(String, String)>,
     /// How many servers are connected to this one.
@@ -164,7 +169,7 @@ struct Node {
 
 impl Node {
     fn stopping(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.load(Ordering::Relaxed) || self.ended.load(Ordering::Relaxed)
     }
 
     fn group(&self) -> Option<Group> {
@@ -175,8 +180,24 @@ impl Node {
         let mut saved = lock(&self.saved);
         let before = saved.clone();
         change(&mut saved);
-        if *saved != before {
-            let _ = saved.save(&self.config.folder);
+        if *saved == before {
+            return;
+        }
+        if let Err(err) = saved.save(&self.config.folder) {
+            self.log.error_once(&format!("Could not save the group; Reason: {err}"));
+        }
+        let (old, new) = (before.group.unwrap_or_default(), saved.group.clone().unwrap_or_default());
+        if new.master.name != old.master.name && !new.master.name.is_empty() {
+            self.log.info(&format!("New master; Master: {}", new.master.name));
+        }
+        if new.backup != old.backup {
+            match &new.backup {
+                Some(b) => self.log.info(&format!(
+                    "Backup Master chosen; Backup Master: {}; Address: {}",
+                    b.name, b.address
+                )),
+                None => self.log.info("No Backup Master now"),
+            }
         }
     }
 
@@ -201,6 +222,17 @@ impl Node {
     }
 
     fn set_link(&self, state: &str, message: &str) {
+        match state {
+            "connected" => {}
+            "joining" | "joined" => {
+                let text = if state == "joining" { "Joining" } else { "Joined the group" };
+                if self.log.is_new(text) {
+                    self.log.info(text);
+                }
+            }
+            "disconnected" => self.log.warn_once(&format!("Not connected; Reason: {message}")),
+            _ => self.log.warn_once(&format!("Not allowed; Reason: {message}")),
+        }
         *lock(&self.link) = (state.to_string(), message.to_string());
     }
 
@@ -248,11 +280,18 @@ impl Node {
             Command::Add(name) => {
                 // A refused name shows nowhere else, so Arsenal checks it first.
                 if name != self.config.server_id {
-                    let _ = lock(&self.allowed).add_code(&name, now_seconds());
+                    // The code itself is a secret and never written here.
+                    match lock(&self.allowed).add_code(&name, now_seconds()) {
+                        Ok(_) => self.log.info(&format!("Join code created; Server: {name}")),
+                        Err(err) => self
+                            .log
+                            .warn(&format!("Join code not created; Server: {name}; Reason: {err}")),
+                    }
                 }
             }
             Command::Remove(name) => {
                 lock(&self.allowed).remove(&name);
+                self.log.info(&format!("Removed from the list; Server: {name}"));
                 self.change_saved(|saved| {
                     saved.old_masters.retain(|p| p.name != name);
                     if let Some(g) = &mut saved.group {
@@ -298,8 +337,10 @@ impl Node {
         };
         // Without the list of allowed servers it would turn everyone away.
         if lock(&self.allowed).by_key(&group.master.key).is_none() {
+            self.log.warn("Not promoted; Reason: The list of allowed servers has not arrived yet");
             return;
         }
+        self.log.info(&format!("Promoted to master; Old master: {}", group.master.name));
         let address = self.master_addresses(&group).into_iter().next().unwrap_or_default();
         self.change_saved(|saved| {
             saved.old_masters.retain(|p| p.key != group.master.key && p.key != self.identity.public);
@@ -320,19 +361,43 @@ impl Node {
     fn exchange_files(&self, last_inbox: &mut String) {
         let me = &self.config.server_id;
         let changes = read_outbox(&self.config.folder, me);
+        let mut new = Vec::new();
         let text = {
             let mut ledger = lock(&self.ledger);
             let known = ledger.highest_number_from(me);
             for change in changes {
                 // A change that could not be saved is tried again, and so are the ones after it.
-                if change.number > known && ledger.add(change, true).is_err() {
-                    break;
+                if change.number <= known {
+                    continue;
+                }
+                match ledger.add(change.clone(), true) {
+                    Ok(true) => new.push(change),
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.log.error_once(&format!("Could not save a change; Reason: {err}"));
+                        break;
+                    }
                 }
             }
             inbox_text(ledger.highest_number_from(me), &ledger.changes_not_from(me))
         };
-        if text != *last_inbox && write_inbox(&self.config.folder, &text).is_ok() {
-            *last_inbox = text;
+        self.log.changes("New on this server", &new);
+        if text == *last_inbox {
+            return;
+        }
+        match write_inbox(&self.config.folder, &text) {
+            Ok(()) => {
+                // Only the first line says what was received from Pesticide.
+                let bans = |t: &str| t.split_once('\n').map(|(_, rest)| rest.to_string());
+                if !last_inbox.is_empty() && bans(&text) != bans(last_inbox) {
+                    let count = text.lines().count() - 1;
+                    self.log.info(&format!("Given to Pesticide; Players in the file: {count}"));
+                }
+                *last_inbox = text;
+            }
+            Err(err) => {
+                self.log.error_once(&format!("Could not write the inbox file; Reason: {err}"))
+            }
         }
     }
 
@@ -376,12 +441,72 @@ impl Node {
     }
 }
 
+/// Runs until `stop` is set, and starts again after an error. Arsenal calls this in a thread.
+pub fn keep_running(config: Config, stop: Arc<AtomicBool>) {
+    let log = Arc::new(Log::new(&config.folder));
+    let wait = |time: Duration| {
+        let started = Instant::now();
+        while started.elapsed() < time && !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    if let Err(err) = take_over(&config.folder, &wait) {
+        log.warn(&err);
+    }
+    while !stop.load(Ordering::Relaxed) {
+        let (config, flag, log) = (config.clone(), Arc::clone(&stop), Arc::clone(&log));
+        let again = Arc::clone(&log);
+        let result = thread::spawn(move || run_with(config, flag, None, log))
+            .join()
+            .unwrap_or_else(|_| Err("Sharing stopped because of a fault in the program".into()));
+        match result {
+            Ok(()) => return,
+            Err(err) => again.error_once(&format!("Sharing cannot run; Reason: {err}")),
+        }
+        wait(Duration::from_secs(10));
+    }
+}
+
+/// Stops the separate program from before, if it still runs. After a crash of Arsenal its status
+/// looks alive for a few seconds, so this waits for that too.
+fn take_over(folder: &Path, wait: &dyn Fn(Duration)) -> Result<(), String> {
+    let elsewhere = || StatusInfo::read(folder).filter(StatusInfo::is_elsewhere);
+    let Some(info) = elsewhere() else {
+        return Ok(());
+    };
+    if !info.in_arsenal {
+        let _ = status::request_stop(folder);
+    }
+    for _ in 0..20 {
+        if elsewhere().is_none() {
+            break;
+        }
+        wait(Duration::from_millis(500));
+    }
+    let _ = fs::remove_file(share_dir(folder).join(status::STOP_FILE));
+    match elsewhere() {
+        None => Ok(()),
+        Some(_) if info.in_arsenal => Err("Another Arsenal is sharing this folder".into()),
+        Some(_) => Err("The old arsenal-share program did not stop".into()),
+    }
+}
+
 /// Runs until `stop` is set or a stop file appears. `bound` receives the address the service
 /// listens on, which is useful when the port is 0.
 pub fn run(
     config: Config,
     stop: Arc<AtomicBool>,
     bound: Option<Sender<SocketAddr>>,
+) -> Result<(), String> {
+    let log = Arc::new(Log::new(&config.folder));
+    run_with(config, stop, bound, log)
+}
+
+fn run_with(
+    config: Config,
+    stop: Arc<AtomicBool>,
+    bound: Option<Sender<SocketAddr>>,
+    log: Arc<Log>,
 ) -> Result<(), String> {
     if !config.folder.is_dir() {
         return Err(format!(
@@ -393,8 +518,8 @@ pub fn run(
     fs::create_dir_all(&share).map_err(|e| format!("Could not create {}: {e}", share.display()))?;
 
     if let Some(info) = StatusInfo::read(&config.folder) {
-        if info.is_fresh() && info.pid != std::process::id() {
-            return Err(format!("A service is already running (process {})", info.pid));
+        if info.is_elsewhere() {
+            return Err(format!("Another program shares this folder (process {})", info.pid));
         }
     }
 
@@ -408,10 +533,13 @@ pub fn run(
             ..StatusInfo::default()
         });
     };
-    let result = run_node(config, &stop, &status, bound);
-    stop.store(true, Ordering::Relaxed);
+    log.info(&format!("Sharing started; Server: {server}"));
+    let result = run_node(config, &stop, &status, bound, &log);
     match &result {
-        Ok(()) => end("stopped", ""),
+        Ok(()) => {
+            log.info("Sharing stopped");
+            end("stopped", "");
+        }
         Err(err) => end("error", err),
     }
     result
@@ -422,6 +550,7 @@ fn run_node(
     stop: &Arc<AtomicBool>,
     status: &Status,
     bound: Option<Sender<SocketAddr>>,
+    log: &Arc<Log>,
 ) -> Result<(), String> {
     let folder = config.folder.clone();
     let share = share_dir(&folder);
@@ -432,7 +561,9 @@ fn run_node(
         allowed: Mutex::new(Allowed::load(&folder)),
         saved: Mutex::new(Saved::load(&folder)),
         fails: FailLog::default(),
+        log: Arc::clone(log),
         stop: Arc::clone(stop),
+        ended: AtomicBool::new(false),
         link: Mutex::new(("starting".into(), String::new())),
         connected: AtomicUsize::new(0),
         identity,
@@ -456,7 +587,7 @@ fn run_node(
     });
 
     let result = main_loop(&node, status, bound);
-    stop.store(true, Ordering::Relaxed);
+    node.ended.store(true, Ordering::Relaxed);
     let _ = client.join();
     let _ = teller.join();
     result
@@ -521,6 +652,7 @@ fn main_loop(
                         if let (Some(tx), Ok(at)) = (bound.take(), open.local_addr()) {
                             let _ = tx.send(at);
                         }
+                        node.log.info(&format!("Listening for other servers; Address: {address}"));
                         listener = Some((address, open));
                     }
                     Err(err) => {
@@ -529,6 +661,7 @@ fn main_loop(
                         if last_status.is_none() && node.is_master() {
                             return Err(problem);
                         }
+                        node.log.error_once(&problem);
                         last_bind = Some(Instant::now());
                     }
                 }
@@ -574,13 +707,32 @@ const READ_LINES: usize = 500;
 const MAX_OPENING: usize = 10_000;
 
 /// What the other side has, and how far this side is in its ledger.
-#[derive(Default)]
 struct Exchange {
+    log: Arc<Log>,
+    peer: String,
     has: HashMap<String, u64>,
     next: usize,
+    /// Sent, but the other side has not said yet that it saved them.
+    sent: Vec<Change>,
+    /// Received and saved since the last answer.
+    received: Vec<Change>,
+    /// What to answer: the highest number from each server.
+    saved: BTreeMap<String, u64>,
 }
 
 impl Exchange {
+    fn new(node: &Node, peer: &str) -> Self {
+        Self {
+            log: Arc::clone(&node.log),
+            peer: peer.to_string(),
+            has: HashMap::new(),
+            next: 0,
+            sent: Vec::new(),
+            received: Vec::new(),
+            saved: BTreeMap::new(),
+        }
+    }
+
     /// The opening lines: who is the master, and what this side has.
     fn open(node: &Node, conn: &mut SecureConn) -> io::Result<()> {
         if let Some(group) = node.group() {
@@ -596,7 +748,14 @@ impl Exchange {
     fn take_have(&mut self, line: &str) {
         let have = line.strip_prefix("HAVE\t").and_then(|r| r.split_once('\t'));
         if let Some((server, number)) = have {
-            self.has.insert(server.to_string(), number.parse().unwrap_or(0));
+            let number = number.parse().unwrap_or(0);
+            let has = self.has.entry(server.to_string()).or_default();
+            *has = (*has).max(number);
+            let (done, open) = std::mem::take(&mut self.sent)
+                .into_iter()
+                .partition(|c: &Change| c.server == server && c.number <= number);
+            self.sent = open;
+            self.log.changes(&format!("Sent to {}", self.peer), &done);
         }
     }
 
@@ -606,7 +765,24 @@ impl Exchange {
         if let Some(change) = line.strip_prefix("CHANGE\t").and_then(Change::parse) {
             let number = self.has.entry(change.server.clone()).or_default();
             *number = (*number).max(change.number);
-            lock(&node.ledger).add(change, false)?;
+            let saved = self.saved.entry(change.server.clone()).or_default();
+            *saved = (*saved).max(change.number);
+            let is_new = lock(&node.ledger).add(change.clone(), false).map_err(|err| {
+                io::Error::new(err.kind(), format!("Could not save a change: {err}"))
+            })?;
+            if is_new {
+                self.received.push(change);
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells the other side what was saved.
+    fn answer(&mut self, conn: &mut SecureConn) -> io::Result<()> {
+        let received = std::mem::take(&mut self.received);
+        self.log.changes(&format!("Received from {}", self.peer), &received);
+        for (server, number) in std::mem::take(&mut self.saved) {
+            conn.send(&format!("HAVE\t{server}\t{number}"))?;
         }
         Ok(())
     }
@@ -621,25 +797,46 @@ impl Exchange {
                 let has = self.has.entry(change.server.clone()).or_default();
                 if change.number > *has {
                     *has = change.number;
-                    news.push(change.to_line());
+                    news.push(change.clone());
                 }
                 self.next += 1;
             }
         }
-        for line in news {
-            conn.send(&format!("CHANGE\t{line}"))?;
+        for change in news {
+            let line = format!("CHANGE\t{}", change.to_line());
+            self.sent.push(change);
+            conn.send(&line)?;
         }
         Ok(())
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        if !self.sent.is_empty() {
+            self.log.warn(&format!(
+                "Not confirmed, so sent again later; Server: {}; Changes: {}",
+                self.peer,
+                self.sent.len()
+            ));
+        }
     }
 }
 
 // ----- the side that listens -----
 
 fn serve(node: &Node, stream: TcpStream) -> io::Result<()> {
-    match Incoming::read(stream)? {
+    let address = stream.peer_addr().map_or(String::new(), |a| a.ip().to_string());
+    let refused = |err: &io::Error| {
+        // A connection that is only opened and closed again is a test whether this server is there.
+        if err.kind() != io::ErrorKind::UnexpectedEof {
+            node.log.warn_once(&format!("Connection refused; Address: {address}; Reason: {err}"));
+        }
+    };
+    match Incoming::read(stream).inspect_err(refused)? {
         Incoming::Join(pending) => serve_join(node, pending),
         Incoming::Session(pending) => {
-            let conn = pending.accept_session(&node.identity)?;
+            let conn = pending.accept_session(&node.identity).inspect_err(refused)?;
             serve_session(node, conn)
         }
     }
@@ -647,20 +844,30 @@ fn serve(node: &Node, stream: TcpStream) -> io::Result<()> {
 
 fn serve_join(node: &Node, pending: Pending) -> io::Result<()> {
     let name = pending.name().to_string();
+    let address = pending.address();
+    let refused = |why: &str| {
+        // The name comes from outside, so it is written only when it could be a real one.
+        let name = if valid_name(&name) { name.as_str() } else { "(not a valid name)" };
+        node.log
+            .warn(&format!("Join refused; Server: {name}; Address: {address}; Reason: {why}"));
+    };
     if !node.is_master() {
         return pending.refuse("This server is not the master");
     }
     if node.fails.blocked() {
+        node.log.warn_once(&format!("Too many wrong join codes; Address: {address}"));
         return pending.refuse("Too many wrong codes. Wait a minute");
     }
     let code = lock(&node.allowed).code_for(&name, now_seconds());
     let Some(code) = code.filter(|_| valid_name(&name)) else {
         node.fails.add();
+        refused(BAD_CODE);
         return pending.refuse(BAD_CODE);
     };
     let mut conn = pending.accept_join(&node.identity, &code).inspect_err(|err| {
         if err.kind() == io::ErrorKind::PermissionDenied {
             node.fails.add();
+            refused(BAD_CODE);
         }
     })?;
     let joined = {
@@ -668,7 +875,10 @@ fn serve_join(node: &Node, pending: Pending) -> io::Result<()> {
         list.redeem(&code, &name, &conn.peer, now_seconds()) && list.save(&node.config.folder).is_ok()
     };
     match node.group().filter(|_| joined) {
-        Some(group) => conn.send(&format!("JOINED\t{}", group.to_line()))?,
+        Some(group) => {
+            node.log.info(&format!("Joined; Server: {name}; Address: {address}"));
+            conn.send(&format!("JOINED\t{}", group.to_line()))?
+        }
         None => conn.send(&format!("DENIED\t{BAD_CODE}"))?,
     }
     conn.finish();
@@ -678,7 +888,9 @@ fn serve_join(node: &Node, pending: Pending) -> io::Result<()> {
 /// One server's connection to this one, the master or the Backup Master.
 fn serve_session(node: &Node, mut conn: SecureConn) -> io::Result<()> {
     let peer = conn.peer.clone();
-    let mut exchange = Exchange::default();
+    let entry = lock(&node.allowed).by_key(&peer).cloned();
+    let name = entry.as_ref().map_or(String::new(), |e| e.name.clone());
+    let mut exchange = Exchange::new(node, &name);
     let mut offered = None;
     for count in 0.. {
         let line = conn.wait()?;
@@ -694,8 +906,11 @@ fn serve_session(node: &Node, mut conn: SecureConn) -> io::Result<()> {
         }
         exchange.take_have(&line);
     }
-    let is_listed = lock(&node.allowed).by_key(&peer).is_some();
-    if !is_listed {
+    if entry.is_none() {
+        node.log.warn_once(&format!(
+            "Connection refused; Address: {}; Reason: This server is not on the list",
+            conn.address()
+        ));
         conn.send("DENIED\tThis server is not on the list")?;
         conn.finish();
         return Ok(());
@@ -710,7 +925,25 @@ fn serve_session(node: &Node, mut conn: SecureConn) -> io::Result<()> {
         return send_away(node, conn);
     }
     Exchange::open(node, &mut conn)?;
+    node.log.info(&format!("Connected; Server: {name}; Address: {}", conn.address()));
+    let result = stay_connected(node, conn, &peer, exchange, &mut sent_group);
+    if !node.stopping() {
+        match &result {
+            Ok(()) => node.log.info(&format!("Disconnected; Server: {name}")),
+            Err(err) => node.log.warn(&format!("Disconnected; Server: {name}; Reason: {err}")),
+        }
+    }
+    result
+}
 
+fn stay_connected(
+    node: &Node,
+    mut conn: SecureConn,
+    peer: &str,
+    mut exchange: Exchange,
+    sent_group: &mut Option<Group>,
+) -> io::Result<()> {
+    let is_serving = || node.is_master() || node.is_backup();
     let _online = Online::new(&node.connected);
     let mut sent_roster = String::new();
     let mut last_check: Option<Instant> = None;
@@ -718,8 +951,8 @@ fn serve_session(node: &Node, mut conn: SecureConn) -> io::Result<()> {
         if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             let listed = {
                 let mut list = lock(&node.allowed);
-                list.touch(&peer, now_seconds(), &conn.address());
-                list.by_key(&peer).is_some()
+                list.touch(peer, now_seconds(), &conn.address());
+                list.by_key(peer).is_some()
             };
             if !listed {
                 conn.send("DENIED\tThis server was removed from the list")?;
@@ -732,13 +965,13 @@ fn serve_session(node: &Node, mut conn: SecureConn) -> io::Result<()> {
             return send_away(node, conn);
         }
         let group = node.group();
-        if group != sent_group {
+        if group != *sent_group {
             if let Some(g) = &group {
                 conn.send(&format!("GROUP\t{}", g.to_line()))?;
             }
-            sent_group = group.clone();
+            *sent_group = group.clone();
         }
-        if node.is_master() && group.is_some_and(|g| g.is_backup(&peer)) {
+        if node.is_master() && group.is_some_and(|g| g.is_backup(peer)) {
             let roster =
                 lock(&node.allowed).roster(&node.config.server_id, &node.identity.public);
             if roster != sent_roster {
@@ -752,6 +985,7 @@ fn serve_session(node: &Node, mut conn: SecureConn) -> io::Result<()> {
                 None => break,
             }
         }
+        exchange.answer(&mut conn)?;
         exchange.send_news(node, &mut conn)?;
         conn.keep_alive(node.config.timing.silence)?;
     }
@@ -951,7 +1185,7 @@ fn session(
     backup: bool,
     is_open: &mut bool,
 ) -> io::Result<End> {
-    let mut exchange = Exchange::default();
+    let mut exchange = Exchange::new(node, &peer.name);
     Exchange::open(node, &mut conn)?;
     let mut last_probe = Instant::now();
     let mut last_line = Instant::now();
@@ -970,6 +1204,13 @@ fn session(
                     *is_open = true;
                     let message = if backup { format!("Using the Backup Master {}", peer.name) } else { String::new() };
                     node.set_link("connected", &message);
+                    node.log.forget();
+                    let role = if backup { "Backup Master" } else { "master" };
+                    node.log.info(&format!(
+                        "Connected to the {role}; Server: {}; Address: {}",
+                        peer.name,
+                        conn.address()
+                    ));
                 }
                 "GROUP" => {
                     if let Some(new) = Group::parse(rest) {
@@ -1002,6 +1243,7 @@ fn session(
             return Ok(End::Moved);
         }
         if *is_open {
+            exchange.answer(&mut conn)?;
             exchange.send_news(node, &mut conn)?;
         } else if last_line.elapsed() > Duration::from_secs(10) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "The other server did not answer"));
@@ -1014,6 +1256,7 @@ fn session(
                 .iter()
                 .any(|a| SecureConn::dial(a, &node.identity, &group.master.key).is_ok());
             if is_back {
+                node.log.info("The master answers again");
                 return Ok(End::Moved);
             }
             last_probe = Instant::now();
@@ -1042,6 +1285,7 @@ fn tell_old_master(node: &Node, old: &Peer) {
         return;
     };
     if theirs.version() >= mine.version() {
+        node.log.info(&format!("The old master knows about the promotion; Server: {}", old.name));
         node.change_saved(|saved| saved.old_masters.retain(|p| p.key != old.key));
         node.adopt(theirs);
     }
@@ -1611,5 +1855,60 @@ mod tests {
         assert!(wait_for(|| b.info().master == "C" && b.info().state == "connected"), "{:?}", b.info());
         m.start();
         assert!(wait_for(|| m.info().master == "C" && m.info().state == "connected"), "{:?}", m.info());
+    }
+
+    #[test]
+    fn the_log_shows_replication_both_ways_and_problems() {
+        let log_of = |s: &Server| {
+            fs::read_to_string(crate::log::file_for_today(&s.dir)).unwrap_or_default()
+        };
+        let mut m = master("log");
+        let n = member("log", "N", &m);
+        n.report(ban("N", 1, 10, "BAN", "player-1"));
+        m.report(ban("M", 1, 20, "UNBAN", "player-2"));
+        assert!(m.sees("N-1") && n.sees("M-1"));
+        for (server, texts) in [
+            (&m, ["Received from N; Type: Ban;", "Sent to N; Type: Un-ban;", "Connected; Server: N;"]),
+            (&n, ["Sent to M; Type: Ban;", "Received from M; Type: Un-ban;", "Connected to the master; Server: M;"]),
+        ] {
+            for text in texts.iter().chain(&["Sharing started;", "New on this server;", "Given to Pesticide;"]) {
+                assert!(wait_for(|| log_of(server).contains(&format!("INFO: {text}"))), "{text}\n{}", log_of(server));
+            }
+        }
+        // One line for each, not one for every connection or try.
+        assert_eq!(log_of(&n).matches("Sent to M;").count(), 1);
+        m.stop();
+        assert!(wait_for(|| log_of(&n).contains("WARNING: Not connected; Reason: M at")));
+        thread::sleep(Duration::from_secs(3));
+        assert!(log_of(&n).matches("WARNING").count() <= 3, "{}", log_of(&n));
+        m.start();
+        assert!(wait_for(|| log_of(&n).matches("Connected to the master").count() == 2));
+        // Join codes are secrets.
+        assert!(!log_of(&m).contains(&n.config.join_code));
+        assert!(log_of(&m).contains("Join code created; Server: N"));
+    }
+
+    #[test]
+    fn sharing_starts_again_after_an_error() {
+        let dir = temp_folder("again-error");
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Config {
+            folder: dir.clone(),
+            server_id: "M".into(),
+            role: Role::Master { listen: taken.local_addr().unwrap().to_string() },
+            join_code: String::new(),
+            timing: FAST,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || keep_running(config, flag));
+        let state = || StatusInfo::read(&dir).unwrap_or_default().state;
+        assert!(wait_for(|| state() == "error"));
+        drop(taken);
+        assert!(wait_for(|| state() == "listening"));
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert_eq!(state(), "stopped");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

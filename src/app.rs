@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use egui::{Button, Context, Key, Modifiers, RichText, ViewportCommand};
-use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use egui_dock::{DockArea, DockState, NodeIndex, Style, TabIndex, TabViewer};
 
 use crate::config::validate::{has_errors, Severity};
 use crate::panels::{self, windows, Tab};
@@ -29,12 +29,19 @@ fn default_dock() -> DockState<Tab> {
     let [top, _bottom] = surface.split_below(
         NodeIndex::root(),
         0.62,
-        vec![Tab::Log, Tab::Launch, Tab::Problems, Tab::Pesticide],
+        vec![Tab::Log, Tab::Launch, Tab::Problems],
     );
     let [_mods, _settings] = surface.split_right(
         top,
         0.42,
-        vec![Tab::Server, Tab::Network, Tab::Rcon, Tab::Gameplay, Tab::Operating],
+        vec![
+            Tab::Server,
+            Tab::Network,
+            Tab::Rcon,
+            Tab::Pesticide,
+            Tab::Gameplay,
+            Tab::Operating,
+        ],
     );
     // Metrics sits leftmost, but the Mods list is what should be on screen at start.
     if let Some(path) = dock.find_tab(&Tab::Mods) {
@@ -45,7 +52,8 @@ fn default_dock() -> DockState<Tab> {
 
 impl ArsenalApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
-        let state = AppState::new();
+        let mut state = AppState::new();
+        state.resume_sharing();
         let dock = state
             .settings
             .dock
@@ -70,7 +78,13 @@ impl ArsenalApp {
             Some(path) => {
                 self.dock.remove_tab(path);
             }
-            None => self.dock.push_to_focused_leaf(tab),
+            // Pesticide always opens next to RCON. Other tabs open in the group clicked last.
+            None => match self.dock.find_tab(&Tab::Rcon).filter(|_| tab == Tab::Pesticide) {
+                Some((surface, node, rcon)) => {
+                    self.dock[surface][node].insert_tab(TabIndex(rcon.0 + 1), tab);
+                }
+                None => self.dock.push_to_focused_leaf(tab),
+            },
         }
     }
 
@@ -357,6 +371,7 @@ impl eframe::App for ArsenalApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_layout();
         self.state.persist_settings();
+        self.state.share.close();
         // A running server is killed when the process is dropped (see `ServerProcess::drop`).
     }
 }

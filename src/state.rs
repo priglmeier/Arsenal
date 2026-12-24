@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use crate::config::validate::{self, Issue};
 use crate::config::{io, Mod, ServerConfig};
 use crate::launch;
-use crate::logfiles::LogFiles;
+use crate::logfiles::{DailyLog, LogFiles};
 use crate::metrics::Metrics;
 use crate::paths;
 use crate::server::{self, ServerEvent, ServerProcess, SERVER_EXE};
@@ -53,10 +53,18 @@ pub enum LogView {
     Script,
     /// What Arsenal itself captured from the server process, plus its own messages.
     Arsenal,
+    /// The sharing log: replication with the other servers.
+    Pesticide,
 }
 
 impl LogView {
-    pub const ALL: [LogView; 4] = [LogView::Console, LogView::Error, LogView::Script, LogView::Arsenal];
+    pub const ALL: [LogView; 5] = [
+        LogView::Console,
+        LogView::Error,
+        LogView::Script,
+        LogView::Arsenal,
+        LogView::Pesticide,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -64,16 +72,17 @@ impl LogView {
             LogView::Error => "Error",
             LogView::Script => "Script",
             LogView::Arsenal => "Arsenal",
+            LogView::Pesticide => "Pesticide",
         }
     }
 
-    /// Index into the followed files, or `None` for Arsenal's own output.
+    /// Index into the followed files, or `None` for the other two.
     pub fn file_index(self) -> Option<usize> {
         match self {
             LogView::Console => Some(0),
             LogView::Error => Some(1),
             LogView::Script => Some(2),
-            LogView::Arsenal => None,
+            LogView::Arsenal | LogView::Pesticide => None,
         }
     }
 }
@@ -156,6 +165,7 @@ pub struct AppState {
     pub server: ServerProcess,
     pub metrics: Metrics,
     pub logfiles: LogFiles,
+    pub sharing_log: DailyLog,
     pub issues: Vec<Issue>,
     pub status: Option<StatusMsg>,
     pub ui: UiState,
@@ -210,6 +220,7 @@ impl AppState {
             server: ServerProcess::new(),
             metrics: Metrics::new(),
             logfiles: LogFiles::new(),
+            sharing_log: DailyLog::default(),
             issues,
             status,
             ui,
@@ -386,6 +397,24 @@ impl AppState {
     /// folder and turns them on. With `overwrite` false, a parameter that is already switched
     /// on with a value is left alone. Returns true when anything was changed.
     /// The `-profile` value, when it is a full path.
+    pub fn pesticide_folder(&self) -> Option<PathBuf> {
+        crate::share::effective_folder(&self.settings.share, self.profile_arg().as_deref())
+    }
+
+    /// Starts the sharing with Arsenal when it was on before.
+    pub fn resume_sharing(&mut self) {
+        if !self.settings.share.on {
+            return;
+        }
+        let result = match self.pesticide_folder() {
+            Some(folder) => self.share.start(&self.settings.share, &folder),
+            None => Err(anyhow::anyhow!("The Pesticide folder was not found")),
+        };
+        if let Err(err) = result {
+            self.set_status(format!("Sharing did not start: {err:#}"), true);
+        }
+    }
+
     pub fn profile_arg(&self) -> Option<PathBuf> {
         self.settings
             .launch
@@ -652,6 +681,10 @@ impl AppState {
         let logs_root = self.logs_root();
         self.logfiles.set_root(logs_root);
         self.logfiles.poll();
+        if self.sharing_log.is_due() {
+            let folder = self.pesticide_folder();
+            self.sharing_log.poll(folder);
+        }
 
         match self.server.poll() {
             ServerEvent::Exited { success, requested } => {
