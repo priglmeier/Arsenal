@@ -357,13 +357,32 @@ impl Pending {
 
 pub const BAD_CODE: &str = "The code was not accepted";
 
+/// The start of the refusal when the master has no code for that server name.
+pub const NO_CODE: &str = "The master has no join code for the server name";
+
 fn connect(address: &str) -> io::Result<TcpStream> {
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "address not found");
-    for addr in address.to_socket_addrs()? {
+    let found = address.to_socket_addrs().map_err(|err| {
+        io::Error::new(err.kind(), format!("{address} is not a valid address"))
+    })?;
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "Address not found");
+    for addr in found {
         match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
             Ok(stream) => return Ok(stream),
-            Err(err) => last = err,
+            Err(err) => last = io::Error::new(err.kind(), explain(&err, addr.port())),
         }
     }
     Err(last)
+}
+
+/// What a failed connection means, and what to check.
+fn explain(err: &io::Error, port: u16) -> String {
+    match err.kind() {
+        io::ErrorKind::ConnectionRefused => format!(
+            "That computer refused port {port}. Check that its sharing is started and uses this port"
+        ),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => format!(
+            "No answer on port {port}. Check the address, and allow TCP port {port} in the firewall there"
+        ),
+        _ => format!("Port {port} cannot be reached: {err}"),
+    }
 }

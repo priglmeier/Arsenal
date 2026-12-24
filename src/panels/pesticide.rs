@@ -77,19 +77,11 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
             match s.role {
                 ShareRole::Master => {
                     ui.label("Listen On");
-                    changed |= ui
-                        .add(TextEdit::singleline(&mut s.listen).desired_width(200.0))
-                        .changed();
+                    changed |= address_and_port(ui, &mut s.listen, "0.0.0.0", &mut s.port);
                 }
                 ShareRole::Member => {
                     ui.label("Master Address");
-                    changed |= ui
-                        .add(
-                            TextEdit::singleline(&mut s.master)
-                                .hint_text("192.168.1.10:7420")
-                                .desired_width(200.0),
-                        )
-                        .changed();
+                    changed |= address_and_port(ui, &mut s.master, "192.168.1.10", &mut s.port);
                     ui.end_row();
                     ui.label("Join Code");
                     ui.horizontal(|ui| {
@@ -109,6 +101,10 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
             }
             ui.end_row();
         });
+    // An address that was pasted with its port is split when the typing is over.
+    if ui.memory(|m| m.focused().is_none()) {
+        changed |= state.settings.share.split_port();
+    }
     if changed {
         state.persist_settings();
     }
@@ -139,7 +135,12 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     });
     if let Some(info) = &state.share.info {
         if !info.message.is_empty() {
-            ui.label(RichText::new(&info.message).weak());
+            // A reason why it does not work has to be easy to read.
+            let text = RichText::new(&info.message);
+            ui.label(match info.state.as_str() {
+                "connected" | "listening" | "joining" | "joined" | "starting" => text.weak(),
+                _ => text.color(ui.visuals().warn_fg_color),
+            });
         }
         if !info.master.is_empty() {
             ui.label(format!("Master: {}", info.master));
@@ -193,6 +194,18 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     }
 }
 
+/// An address and its port, side by side.
+fn address_and_port(ui: &mut Ui, address: &mut String, hint: &str, port: &mut String) -> bool {
+    ui.horizontal(|ui| {
+        let address = TextEdit::singleline(address).hint_text(hint).desired_width(200.0);
+        let mut changed = ui.add(address).changed();
+        ui.label("Port");
+        changed |= ui.add(TextEdit::singleline(port).desired_width(60.0)).changed();
+        changed
+    })
+    .inner
+}
+
 /// Why Start, Join, or Apply Changes did not work. It is shown next to the buttons.
 fn start_error_id() -> egui::Id {
     egui::Id::new("pesticide_start_error")
@@ -241,15 +254,6 @@ fn promote(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>) {
     ui.data_mut(|d| d.insert_temp(id, asked));
 }
 
-/// The address to suggest for a Backup Master: where it connects from, with the usual port.
-fn suggested_address(address: &str) -> String {
-    match address {
-        "" => String::new(),
-        a if a.contains(':') => format!("[{a}]:7420"),
-        a => format!("{a}:7420"),
-    }
-}
-
 /// The master's list of allowed servers, with Add Server, Remove, and the Backup Master.
 fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, running: bool) {
     ui.strong("Allowed Servers");
@@ -258,7 +262,7 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
     let backup = state.share.info.as_ref().map(|i| i.backup.clone()).unwrap_or_default();
     // The server that is about to become the Backup Master, and its address.
     let choice_id = egui::Id::new("pesticide_backup_choice");
-    let mut choice: Option<(String, String)> = ui.data_mut(|d| d.get_temp(choice_id));
+    let mut choice: Option<(String, String, String)> = ui.data_mut(|d| d.get_temp(choice_id));
     let mut clear_backup = false;
 
     Grid::new("pesticide_allowed")
@@ -294,7 +298,11 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
                     .add_enabled(running, egui::Button::new("Set As Backup Master"))
                     .clicked()
                 {
-                    choice = Some((server.name.clone(), suggested_address(&server.address)));
+                    choice = Some((
+                        server.name.clone(),
+                        server.address.clone(),
+                        state.settings.share.port.clone(),
+                    ));
                 }
                 ui.end_row();
             }
@@ -311,17 +319,15 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
         });
 
     let mut close = false;
-    if let Some((server, address)) = &mut choice {
+    if let Some((server, address, port)) = &mut choice {
         ui.horizontal(|ui| {
             ui.label(format!("Address Of {server}"));
-            ui.add(
-                TextEdit::singleline(address)
-                    .hint_text("192.168.1.11:7420")
-                    .desired_width(200.0),
-            );
+            address_and_port(ui, address, "192.168.1.11", port);
             if ui.add_enabled(running, egui::Button::new("Set")).clicked() {
                 if let Some(dir) = folder {
-                    match state.share.set_backup(dir, server, address) {
+                    let result = crate::share::with_port(address, port)
+                        .and_then(|address| state.share.set_backup(dir, server, &address));
+                    match result {
                         Ok(()) => {
                             close = true;
                             state.set_status("Backup Master requested", false);
@@ -342,7 +348,7 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
         Some(choice) => {
             d.insert_temp(choice_id, choice);
         }
-        None => d.remove::<(String, String)>(choice_id),
+        None => d.remove::<(String, String, String)>(choice_id),
     });
 
     let id = egui::Id::new("pesticide_new_server");
@@ -414,7 +420,7 @@ fn describe(state: &str) -> &'static str {
         "joined" => "Joined",
         "denied" => "Not Allowed",
         "needs code" => "Needs A Join Code",
-        "disconnected" => "Disconnected",
+        "disconnected" => "Not Connected",
         _ => "Running",
     }
 }

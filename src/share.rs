@@ -101,7 +101,7 @@ impl ShareControl {
     /// Chooses the Backup Master and the address the other servers reach it at.
     pub fn set_backup(&mut self, folder: &Path, name: &str, address: &str) -> Result<()> {
         if port_of(address).is_none() {
-            bail!("Enter an address with a port, such as 192.168.1.11:7420");
+            bail!("Enter an address with a port, such as 192.168.1.11:7240");
         }
         commands::send(folder, &ShareCommand::Backup(name.to_string(), address.trim().to_string()))
             .context("Could not send the request to the sharing")?;
@@ -197,8 +197,24 @@ impl ShareControl {
         Some(old_folder.as_path()) != folder
             || old.server_id.trim() != settings.server_id.trim()
             || old.role != settings.role
+            || old.port.trim() != settings.port.trim()
             || address(old) != address(settings)
     }
+}
+
+/// `192.168.1.10` and `7240` become `192.168.1.10:7240`.
+pub fn with_port(address: &str, port: &str) -> Result<String> {
+    let (address, port) = (address.trim(), port.trim());
+    if port.parse::<u16>().map_or(true, |p| p == 0) {
+        bail!("Enter a port from 1 to 65535");
+    }
+    if address.contains(char::is_whitespace) {
+        bail!("The address cannot contain spaces");
+    }
+    Ok(match address.contains(':') && !address.starts_with('[') {
+        true => format!("[{address}]:{port}"),
+        false => format!("{address}:{port}"),
+    })
 }
 
 /// Checks the settings and turns them into what the sharing needs.
@@ -216,14 +232,14 @@ fn share_config(settings: &ShareSettings, folder: &Path) -> Result<Config> {
             if listen.is_empty() {
                 bail!("Enter the address to listen on first");
             }
-            (Role::Master { listen: listen.to_string() }, String::new())
+            (Role::Master { listen: with_port(listen, &settings.port)? }, String::new())
         }
         ShareRole::Member => {
             let master = settings.master.trim();
             if master.is_empty() {
                 bail!("Enter the master's address first");
             }
-            (Role::Member { master: master.to_string() }, settings.code.trim().to_string())
+            (Role::Member { master: with_port(master, &settings.port)? }, settings.code.trim().to_string())
         }
     };
     Ok(Config {
@@ -244,8 +260,9 @@ mod tests {
             folder: String::new(),
             server_id: "MSTP-1".into(),
             role,
-            listen: "0.0.0.0:7420".into(),
-            master: "192.168.1.10:7420".into(),
+            listen: "0.0.0.0".into(),
+            master: "192.168.1.10".into(),
+            port: "7240".into(),
             code: "K7QM-4XNP-R2TB".into(),
             on: false,
         }
@@ -287,10 +304,10 @@ mod tests {
     fn the_master_and_member_get_their_own_options() {
         let folder = Path::new("/p");
         let master = share_config(&settings(ShareRole::Master), folder).unwrap();
-        assert!(matches!(master.role, Role::Master { listen } if listen == "0.0.0.0:7420"));
+        assert!(matches!(master.role, Role::Master { listen } if listen == "0.0.0.0:7240"));
         assert!(master.join_code.is_empty());
         let member = share_config(&settings(ShareRole::Member), folder).unwrap();
-        assert!(matches!(member.role, Role::Member { master } if master == "192.168.1.10:7420"));
+        assert!(matches!(member.role, Role::Member { master } if master == "192.168.1.10:7240"));
         assert_eq!(member.join_code, "K7QM-4XNP-R2TB");
     }
 
@@ -298,7 +315,10 @@ mod tests {
     fn it_runs_inside_arsenal_and_stops_with_it() {
         let dir = temp_dir("inside");
         let mut s = settings(ShareRole::Master);
-        s.listen = "127.0.0.1:0".into();
+        // A port that is free right now.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        s.listen = "127.0.0.1".into();
+        s.port = free.to_string();
         let mut control = ShareControl::default();
         control.start(&s, &dir).unwrap();
         let wait = |control: &mut ShareControl| {

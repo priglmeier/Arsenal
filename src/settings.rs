@@ -78,14 +78,57 @@ pub struct ShareSettings {
     /// This server's name in the group, such as "MSTP-Taconite".
     pub server_id: String,
     pub role: ShareRole,
-    /// Master only: where to listen.
+    /// Master only: which of its own addresses it listens on. 0.0.0.0 is all of them.
     pub listen: String,
-    /// Member only: the master's address.
+    /// Member only: the master's address, without the port.
     pub master: String,
+    /// The master's port, the same number on every server.
+    pub port: String,
     /// Member only: the one-time join code from the master. Used once.
     pub code: String,
     /// Start was clicked, and not Stop since: the sharing starts with Arsenal.
     pub on: bool,
+}
+
+pub const DEFAULT_PORT: &str = "7240";
+
+impl ShareSettings {
+    /// Moves a port that is part of an address into its own field. Settings from before have it
+    /// there, and an address with a port can be pasted.
+    pub fn split_port(&mut self) -> bool {
+        // Both are split, but the port that counts is the one of the role in use.
+        let listen = take_port(&mut self.listen);
+        let master = take_port(&mut self.master);
+        let port = match self.role {
+            ShareRole::Master => listen,
+            ShareRole::Member => master,
+        };
+        let found = port.is_some();
+        if let Some(port) = port {
+            self.port = port;
+        }
+        found
+    }
+
+    /// Settings from before the Port field, when the default was 7420.
+    fn update(&mut self) {
+        if self.split_port() && self.port == "7420" {
+            self.port = DEFAULT_PORT.to_string();
+        }
+    }
+}
+
+/// `192.168.1.10:7240` becomes `192.168.1.10`, and the port is returned. An IPv6 address without
+/// brackets has several colons and no port.
+fn take_port(address: &mut String) -> Option<String> {
+    let text = address.trim().to_string();
+    let (host, port) = text.rsplit_once(':')?;
+    let is_plain = !host.contains(':') || (host.starts_with('[') && host.ends_with(']'));
+    if !is_plain || host.is_empty() || port.parse::<u16>().is_err() {
+        return None;
+    }
+    *address = host.to_string();
+    Some(port.to_string())
 }
 
 impl Default for ShareSettings {
@@ -94,8 +137,9 @@ impl Default for ShareSettings {
             folder: String::new(),
             server_id: String::new(),
             role: ShareRole::Member,
-            listen: "0.0.0.0:7420".to_string(),
+            listen: "0.0.0.0".to_string(),
             master: String::new(),
+            port: DEFAULT_PORT.to_string(),
             code: String::new(),
             on: false,
         }
@@ -151,10 +195,12 @@ impl AppSettings {
 
     /// Loads the saved settings, or defaults when there are none or they cannot be read.
     pub fn load() -> Self {
-        settings_path()
+        let mut settings: Self = settings_path()
             .and_then(|path| fs::read_to_string(path).ok())
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.share.update();
+        settings
     }
 
     pub fn save(&self) -> Result<()> {
@@ -170,6 +216,22 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_in_an_address_moves_to_its_own_field() {
+        let mut s = ShareSettings { listen: "0.0.0.0:7420".into(), role: ShareRole::Master, ..Default::default() };
+        s.update();
+        assert_eq!((s.listen.as_str(), s.port.as_str()), ("0.0.0.0", "7240"));
+        let mut s = ShareSettings { listen: "0.0.0.0:7420".into(), ..Default::default() };
+        s.master = "192.168.1.10:9000".into();
+        s.split_port();
+        assert_eq!((s.master.as_str(), s.port.as_str()), ("192.168.1.10", "9000"));
+        s.split_port();
+        assert_eq!((s.master.as_str(), s.port.as_str()), ("192.168.1.10", "9000"));
+        s.master = "fe80::1".into();
+        s.split_port();
+        assert_eq!((s.master.as_str(), s.port.as_str()), ("fe80::1", "9000"));
+    }
 
     #[test]
     fn missing_fields_fall_back_to_defaults() {
