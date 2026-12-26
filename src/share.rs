@@ -128,6 +128,14 @@ impl ShareControl {
         Ok(())
     }
 
+    /// Asks for everything to be compared with every connected server now.
+    pub fn sync(&mut self, folder: &Path) -> Result<()> {
+        commands::send(folder, &ShareCommand::Sync)
+            .context("Could not send the request to the sharing")?;
+        self.last_poll = None;
+        Ok(())
+    }
+
     pub fn back_up(&mut self, folder: &Path) -> Result<()> {
         commands::send(folder, &ShareCommand::Save)
             .context("Could not send the request to the sharing")?;

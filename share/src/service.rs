@@ -202,6 +202,31 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Sync Now: how far each open connection is with comparing everything once more.
+#[derive(Default)]
+struct SyncState {
+    is_asked: bool,
+    /// Goes up with each Sync Now.
+    round: u64,
+    /// Set while a round is under way.
+    started: Option<Instant>,
+    note: String,
+    open: Vec<OpenSession>,
+    next_id: u64,
+}
+
+struct OpenSession {
+    id: u64,
+    name: String,
+    /// The last round in which both sides had the same.
+    done: u64,
+    /// How many changes of the ledger the other side has confirmed or had.
+    level: usize,
+}
+
+/// How long Sync Now waits for a connection and for the answers.
+const SYNC_WITHIN: Duration = Duration::from_secs(12);
+
 /// Everything the threads share. No thread holds two of the locks at the same time.
 struct Node {
     config: Config,
@@ -212,6 +237,7 @@ struct Node {
     clock: Mutex<Clock>,
     /// How the last backup or restore went.
     backup_note: Mutex<String>,
+    sync: Arc<Mutex<SyncState>>,
     fails: FailLog,
     log: Arc<Log>,
     stop: Arc<AtomicBool>,
@@ -335,6 +361,7 @@ impl Node {
     fn carry_out(&self, command: Command) {
         match command {
             Command::Promote => self.promote(),
+            Command::Sync => lock(&self.sync).is_asked = true,
             // The list of allowed servers changes only on the master.
             _ if !self.is_master() => {}
             Command::Save => self.back_up_now(),
@@ -415,6 +442,76 @@ impl Node {
                 backup: None,
             });
         });
+    }
+
+    // ----- Sync Now -----
+
+    /// Starts a round. The files of Pesticide were read just before.
+    fn start_sync(&self) {
+        let mut sync = lock(&self.sync);
+        if std::mem::take(&mut sync.is_asked) {
+            sync.round += 1;
+            sync.started = Some(Instant::now());
+            sync.note = "Synchronizing...".to_string();
+        }
+    }
+
+    /// How the round went, once every connected server has the same, or the time is over.
+    fn sync_result(&self) -> Option<(bool, String)> {
+        let count = lock(&self.ledger).entries.len();
+        let (done, silent) = {
+            let sync = lock(&self.sync);
+            let started = sync.started?;
+            // A server that has just connected again can have an old connection for a moment.
+            let mut names: BTreeMap<String, bool> = BTreeMap::new();
+            for s in &sync.open {
+                *names.entry(s.name.clone()).or_default() |= s.done >= sync.round && s.level == count;
+            }
+            let is_done = !names.is_empty() && names.values().all(|done| *done);
+            if !is_done && started.elapsed() < SYNC_WITHIN {
+                return None;
+            }
+            let (done, silent): (Vec<_>, Vec<_>) = names.into_iter().partition(|(_, done)| *done);
+            let only_names = |list: Vec<(String, bool)>| list.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+            (only_names(done), only_names(silent))
+        };
+        let mut problems = Vec::new();
+        if !silent.is_empty() {
+            problems.push(format!("No answer: {}", silent.join(", ")));
+        }
+        if self.is_master() {
+            let listed: Vec<String> = lock(&self.allowed).servers.iter().map(|s| s.name.clone()).collect();
+            let missing: Vec<&str> = listed
+                .iter()
+                .filter(|n| !done.contains(n) && !silent.contains(n))
+                .map(String::as_str)
+                .collect();
+            if listed.is_empty() {
+                problems.push("No servers on the list".to_string());
+            } else if !missing.is_empty() {
+                problems.push(format!("Not connected: {}", missing.join(", ")));
+            }
+        } else if done.is_empty() && silent.is_empty() {
+            problems.push("No connection to the master".to_string());
+        }
+        let time = chrono::Local::now().format("%I:%M:%S %p");
+        let result = match done.is_empty() {
+            true => "Not synchronized".to_string(),
+            false => format!("Synchronized; With: {}; Time: {time}", done.join(", ")),
+        };
+        problems.insert(0, result);
+        Some((problems.len() > 1, problems.join("; ")))
+    }
+
+    fn finish_sync(&self, (is_problem, text): (bool, String)) {
+        if is_problem {
+            self.log.warn(&format!("Sync Now; {text}"));
+        } else {
+            self.log.info(&format!("Sync Now; {text}"));
+        }
+        let mut sync = lock(&self.sync);
+        sync.started = None;
+        sync.note = format!("{}{text}", if is_problem { "!" } else { "" });
     }
 
     // ----- the group's time -----
@@ -610,6 +707,7 @@ impl Node {
             info.message = problem.to_string();
         }
         info.saved = lock(&self.backup_note).clone();
+        info.synced = lock(&self.sync).note.clone();
         if let Some(b) = group.backup {
             info.backup = b.name;
             info.backup_address = b.address;
@@ -746,6 +844,7 @@ fn run_node(
         saved: Mutex::new(Saved::load(&folder)),
         clock: Mutex::new(Clock::load(&folder)),
         backup_note: Mutex::new(String::new()),
+        sync: Arc::default(),
         fails: FailLog::default(),
         log: Arc::clone(log),
         stop: Arc::clone(stop),
@@ -899,7 +998,13 @@ fn main_loop(
                 listening = None;
             }
         }
+        let synced = node.sync_result();
         node.exchange_files(&mut last_inbox);
+        // What came in is in Pesticide's file now.
+        if let Some(result) = synced {
+            node.finish_sync(result);
+        }
+        node.start_sync();
         if last_backup.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
             node.back_up_daily();
             last_backup = Some(Instant::now());
@@ -961,6 +1066,17 @@ struct Exchange {
     saved: BTreeMap<String, u64>,
     /// Both sides had the same changes once since they connected.
     is_even: bool,
+    sync: Arc<Mutex<SyncState>>,
+    /// This connection in the list of open ones, from the first sending on.
+    id: Option<u64>,
+    /// The last round of Sync Now that was started here.
+    round: u64,
+    /// Asked the other side what it has, and it has not answered yet.
+    is_waiting: bool,
+    /// The other side asked what this one has.
+    is_asked: bool,
+    /// How often both sides were compared again because something was missing.
+    repeats: u32,
 }
 
 impl Exchange {
@@ -977,6 +1093,12 @@ impl Exchange {
             received: Vec::new(),
             saved: BTreeMap::new(),
             is_even: false,
+            sync: Arc::clone(&node.sync),
+            id: None,
+            round: 0,
+            is_waiting: false,
+            is_asked: false,
+            repeats: 0,
         }
     }
 
@@ -986,6 +1108,12 @@ impl Exchange {
             conn.send(&format!("GROUP\t{}", group.to_line()))?;
         }
         node.send_time(conn)?;
+        Self::send_summary(node, conn)?;
+        conn.send("READY")
+    }
+
+    /// What this side has.
+    fn send_summary(node: &Node, conn: &mut SecureConn) -> io::Result<()> {
         let (have, sums) = {
             let ledger = lock(&node.ledger);
             (ledger.highest.clone(), ledger.sums(|_| u64::MAX))
@@ -995,7 +1123,46 @@ impl Exchange {
             let sum = sums.get(&server).copied().unwrap_or(0);
             conn.send(&format!("SUM\t{server}\t{number}\t{sum}"))?;
         }
-        conn.send("READY")
+        Ok(())
+    }
+
+    /// Compares everything again. An older Arsenal ignores the question.
+    fn ask(&mut self, node: &Node, conn: &mut SecureConn) -> io::Result<()> {
+        Self::send_summary(node, conn)?;
+        conn.send("CHECK")?;
+        self.is_even = false;
+        self.is_waiting = true;
+        Ok(())
+    }
+
+    /// Goes through all changes again, with what the other side has just said it has.
+    fn begin_again(&mut self) {
+        self.start = None;
+        self.next = 0;
+    }
+
+    /// The current round of Sync Now. The first call puts this connection on the list.
+    fn join_round(&mut self) -> u64 {
+        let mut sync = lock(&self.sync);
+        if self.id.is_none() {
+            sync.next_id += 1;
+            let id = sync.next_id;
+            sync.open.push(OpenSession { id, name: self.peer.clone(), done: 0, level: 0 });
+            self.id = Some(id);
+            // The opening lines have just compared everything.
+            self.round = sync.round;
+        }
+        sync.round
+    }
+
+    fn report_level(&self) {
+        let mut sync = lock(&self.sync);
+        if let Some(s) = sync.open.iter_mut().find(|s| Some(s.id) == self.id) {
+            s.level = self.next;
+            if self.is_even {
+                s.done = self.round;
+            }
+        }
     }
 
     fn take_have(&mut self, line: &str) {
@@ -1020,8 +1187,16 @@ impl Exchange {
         }
     }
 
-    /// Takes a `HAVE`, `SUM`, or `CHANGE` line. Other lines are ignored.
+    /// Takes a `HAVE`, `SUM`, `CHECK`, `CHECKED`, or `CHANGE` line. Other lines are ignored.
     fn take(&mut self, node: &Node, line: &str) -> io::Result<()> {
+        match line {
+            "CHECK" => self.is_asked = true,
+            "CHECKED" => {
+                self.is_waiting = false;
+                self.begin_again();
+            }
+            _ => {}
+        }
         self.take_have(line);
         if let Some(change) = line.strip_prefix("CHANGE\t").and_then(Change::parse) {
             let number = self.has.entry(change.server.clone()).or_default();
@@ -1043,18 +1218,29 @@ impl Exchange {
         Ok(())
     }
 
-    /// Tells the other side what was saved.
-    fn answer(&mut self, conn: &mut SecureConn) -> io::Result<()> {
+    /// Tells the other side what was saved, and what this side has when it was asked.
+    fn answer(&mut self, node: &Node, conn: &mut SecureConn) -> io::Result<()> {
         let received = std::mem::take(&mut self.received);
         self.log.changes(&format!("Received from {}", self.peer), &received);
         for (server, number) in std::mem::take(&mut self.saved) {
             conn.send(&format!("HAVE\t{server}\t{number}"))?;
+        }
+        if std::mem::take(&mut self.is_asked) {
+            Self::send_summary(node, conn)?;
+            conn.send("CHECKED")?;
+            self.begin_again();
         }
         Ok(())
     }
 
     /// Sends what the other side lacks.
     fn send_news(&mut self, node: &Node, conn: &mut SecureConn) -> io::Result<()> {
+        let round = self.join_round();
+        if self.round != round {
+            self.round = round;
+            self.repeats = 0;
+            self.ask(node, conn)?;
+        }
         let mut news = Vec::new();
         {
             let ledger = lock(&node.ledger);
@@ -1085,14 +1271,26 @@ impl Exchange {
             self.sent.push(change);
             conn.send(&line)?;
         }
-        if !self.is_even && self.sent.is_empty() {
-            let ledger = lock(&node.ledger);
-            let count = ledger.entries.len();
-            let has_all = |(server, number): (&String, &u64)| ledger.highest_number_from(server) >= *number;
-            if self.next == count && self.has.iter().all(has_all) {
-                self.is_even = true;
-                self.log.info(&format!("Up to date; Server: {}; Changes stored: {count}", self.peer));
+        if !self.is_even && !self.is_waiting && self.sent.is_empty() {
+            let (count, has_all) = {
+                let ledger = lock(&node.ledger);
+                let has = |(server, number): (&String, &u64)| ledger.highest_number_from(server) >= *number;
+                (ledger.entries.len(), self.has.iter().all(has))
+            };
+            if self.next == count && has_all {
+                let had_gaps = self.start.as_ref().is_some_and(|s| !s.gaps.is_empty());
+                if had_gaps && self.repeats < 3 {
+                    // Both sides have filled the gaps by now. This shows whether nothing is left.
+                    self.repeats += 1;
+                    self.ask(node, conn)?;
+                } else {
+                    self.is_even = true;
+                    self.log.info(&format!("Up to date; Server: {}; Changes stored: {count}", self.peer));
+                }
             }
+        }
+        if self.sent.is_empty() {
+            self.report_level();
         }
         Ok(())
     }
@@ -1100,6 +1298,7 @@ impl Exchange {
 
 impl Drop for Exchange {
     fn drop(&mut self) {
+        lock(&self.sync).open.retain(|s| Some(s.id) != self.id);
         if !self.sent.is_empty() {
             self.log.warn(&format!(
                 "Not confirmed, so sent again later; Server: {}; Changes: {}",
@@ -1294,7 +1493,7 @@ fn stay_connected(
                 None => break,
             }
         }
-        exchange.answer(&mut conn)?;
+        exchange.answer(node, &mut conn)?;
         exchange.send_news(node, &mut conn)?;
         conn.keep_alive(node.config.timing.silence)?;
     }
@@ -1568,7 +1767,7 @@ fn session(
             return Ok(End::Moved);
         }
         if *is_open {
-            exchange.answer(&mut conn)?;
+            exchange.answer(node, &mut conn)?;
             exchange.send_news(node, &mut conn)?;
         } else if last_line.elapsed() > Duration::from_secs(10) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "The other server did not answer"));
@@ -2264,6 +2463,56 @@ mod tests {
         let o = server("why", "N", Role::Member { master: free.to_string() }, code);
         assert!(wait_for(|| o.info().state == "disconnected"));
         assert!(o.info().message.contains(&format!("port {}", free.port())), "{:?}", o.info());
+    }
+
+    #[test]
+    fn sync_now_compares_everything_with_every_server() {
+        let mut m = master("sync");
+        m.command(Command::Sync);
+        assert!(wait_for(|| m.info().synced.contains("No servers on the list")), "{:?}", m.info());
+        let mut n = member("sync", "N", &m);
+        let o = member("sync", "O", &m);
+        m.report(ban("M", 1, 100, "BAN", "player-a"));
+        // The game writes the outbox, and Sync Now is clicked right after it.
+        write_outbox(&n.dir, &[ban("N", 1, 110, "BAN", "player-b")]);
+        n.command(Command::Sync);
+        assert!(wait_for(|| n.info().synced.starts_with("Synchronized; With: M;")), "{:?}", n.info());
+        let ledger = |s: &Server| fs::read_to_string(share_dir(&s.dir).join("ledger.txt")).unwrap_or_default();
+        assert!(ledger(&m).contains("N-1") && inbox(&n.dir).contains("; M-1;"));
+        write_outbox(&n.dir, &[]);
+
+        m.command(Command::Sync);
+        assert!(wait_for(|| m.info().synced.starts_with("Synchronized; With: N, O;")), "{:?}", m.info());
+        assert!(ledger(&o).contains("N-1"));
+        let first = m.info().synced;
+
+        n.stop();
+        m.command(Command::Sync);
+        assert!(wait_for(|| m.info().synced.starts_with("!Synchronized; With: O;")), "{:?}", m.info());
+        assert!(m.info().synced.ends_with("Not connected: N") && m.info().synced != first);
+
+        m.stop();
+        o.command(Command::Sync);
+        assert!(wait_for(|| o.info().synced == "!Not synchronized; No connection to the master"));
+        m.start();
+        assert!(wait_for(|| o.info().state == "connected"));
+        o.command(Command::Sync);
+        assert!(wait_for(|| o.info().synced.starts_with("Synchronized; With: M;")), "{:?}", o.info());
+    }
+
+    #[test]
+    fn sync_now_sends_nothing_twice() {
+        let m = master("syncgap");
+        let n = member("syncgap", "N", &m);
+        for number in 1..=3 {
+            m.report(ban("M", number, number as i64, "BAN", &format!("player-{number}")));
+        }
+        assert!(n.sees("M-3"));
+        m.command(Command::Sync);
+        assert!(wait_for(|| m.info().synced.starts_with("Synchronized; With: N;")), "{:?}", m.info());
+        // Nothing was sent or stored twice.
+        let text = fs::read_to_string(share_dir(&n.dir).join("ledger.txt")).unwrap();
+        assert_eq!(text.lines().count(), 3);
     }
 
     /// A change that Pesticide reports with the time of its own clock.

@@ -8,6 +8,8 @@ use crate::settings::ShareRole;
 use crate::share;
 use crate::state::AppState;
 
+const NOT_RUNNING: &str = "Sharing is not running";
+
 pub fn ui(state: &mut AppState, ui: &mut Ui) {
     let profile = state.profile_arg();
     let folder = share::effective_folder(&state.settings.share, profile.as_deref());
@@ -172,6 +174,22 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
         }
     });
 
+    ui.horizontal(|ui| {
+        let button = ui
+            .add_enabled(running, egui::Button::new("Sync Now"))
+            .on_disabled_hover_text(NOT_RUNNING);
+        if let (true, Some(dir)) = (button.clicked(), folder.as_deref()) {
+            if let Err(err) = state.share.sync(dir) {
+                state.set_status(format!("{err:#}"), true);
+            }
+        }
+        let synced = state.share.info.as_ref().map_or("", |i| i.synced.as_str());
+        match synced.strip_prefix('!') {
+            Some(problem) => ui.colored_label(ui.visuals().warn_fg_color, problem),
+            None => ui.label(synced),
+        };
+    });
+
     // After a promotion the role of the running sharing counts, not the one in the settings.
     let role = state
         .share
@@ -290,7 +308,8 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
                 } else {
                     ui.weak("Offline");
                 }
-                ui.label(ago(now, server.last_seen));
+                // The time counts only when it is gone.
+                ui.label(if online { "Now".to_string() } else { ago(now, server.last_seen) });
                 if ui.button("Remove").clicked() {
                     remove = Some(server.name.clone());
                 }
@@ -405,7 +424,6 @@ fn allowed_servers(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, run
 
 /// The master's backups: the last one, Back Up Now, and Restore with a second click.
 fn backups(state: &mut AppState, ui: &mut Ui, folder: Option<&Path>, running: bool) {
-    const NOT_RUNNING: &str = "Sharing is not running";
     ui.strong("Backups");
     let shown = |b: &arsenal_share::backup::Backup| b.time.format("%m/%d/%Y %I:%M:%S %p").to_string();
     let choice_id = egui::Id::new("pesticide_restore_choice");

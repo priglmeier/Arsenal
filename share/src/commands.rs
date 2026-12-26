@@ -7,6 +7,7 @@
 //! - `REMOVE  name`: takes a server off the list
 //! - `BACKUP  name  address`: chooses the Backup Master and the address it is reached at
 //! - `NOBACKUP`: the group has no Backup Master any more
+//! - `SYNC`: compares everything with every connected server
 //! - `SAVE`: creates a backup of the shared changes
 //! - `RESTORE  file`: adds what is missing from a backup
 //! - `PROMOTE`: on the Backup Master, turns it into the master
@@ -27,6 +28,7 @@ pub enum Command {
     Backup(String, String),
     NoBackup,
     Promote,
+    Sync,
     Save,
     Restore(String),
 }
@@ -48,6 +50,7 @@ pub fn send(folder: &Path, command: &Command) -> io::Result<()> {
         Command::Backup(name, address) => format!("BACKUP\t{name}\t{address}\n"),
         Command::NoBackup => "NOBACKUP\n".to_string(),
         Command::Promote => "PROMOTE\n".to_string(),
+        Command::Sync => "SYNC\n".to_string(),
         Command::Save => "SAVE\n".to_string(),
         Command::Restore(name) => format!("RESTORE\t{name}\n"),
     };
@@ -80,6 +83,7 @@ pub fn take(folder: &Path) -> Vec<Command> {
                 }
                 ["NOBACKUP"] => out.push(Command::NoBackup),
                 ["PROMOTE"] => out.push(Command::Promote),
+                ["SYNC"] => out.push(Command::Sync),
                 ["SAVE"] => out.push(Command::Save),
                 ["RESTORE", name] => out.push(Command::Restore(name.to_string())),
                 _ => {}
@@ -105,6 +109,7 @@ mod tests {
             Command::Backup("S4".into(), "10.0.0.4:7420".into()),
             Command::NoBackup,
             Command::Promote,
+            Command::Sync,
             Command::Save,
             Command::Restore("file.txt".into()),
         ];

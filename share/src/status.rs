@@ -2,7 +2,7 @@
 //!
 //! `Share/service.status` holds `key=value` lines: `state`, `role`, `server`, `pid`,
 //! `updated` (seconds since 1970), `message`, `master`, `backup`, `backup_address`,
-//! and `saved` (how the last backup or restore went). A copy that was updated in the last
+//! `saved` (how the last backup or restore went), and `synced` (how Sync Now went). A copy that was updated in the last
 //! few seconds means a service is running.
 
 use std::fs;
@@ -34,7 +34,7 @@ impl Status {
     /// Writes the status. The process and the time are filled in here.
     pub fn write(&self, info: &StatusInfo) {
         let text = format!(
-            "state={}\nrole={}\nserver={}\npid={}\nupdated={}\nmessage={}\nmaster={}\nbackup={}\nbackup_address={}\nsaved={}\nprogram=arsenal\n",
+            "state={}\nrole={}\nserver={}\npid={}\nupdated={}\nmessage={}\nmaster={}\nbackup={}\nbackup_address={}\nsaved={}\nsynced={}\nprogram=arsenal\n",
             info.state,
             info.role,
             info.server,
@@ -45,6 +45,7 @@ impl Status {
             info.backup,
             info.backup_address,
             info.saved.replace(['\n', '\r'], " "),
+            info.synced.replace(['\n', '\r'], " "),
         );
         let _ = fs::write(self.dir.join(STATUS_FILE), text);
     }
@@ -77,6 +78,8 @@ pub struct StatusInfo {
     pub backup_address: String,
     /// How the last backup or restore went. A problem starts with `!`.
     pub saved: String,
+    /// How Sync Now went. A problem starts with `!`.
+    pub synced: String,
     /// False for the separate program that did the sharing before it was built into Arsenal.
     pub in_arsenal: bool,
 }
@@ -101,6 +104,7 @@ impl StatusInfo {
                 "backup" => info.backup = value.to_string(),
                 "backup_address" => info.backup_address = value.to_string(),
                 "saved" => info.saved = value.to_string(),
+                "synced" => info.synced = value.to_string(),
                 "program" => info.in_arsenal = value == "arsenal",
                 _ => {}
             }

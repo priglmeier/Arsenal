@@ -14,6 +14,8 @@
 //! - `HAVE  server  number`: the highest change of that server this side has
 //! - `SUM  server  number  sum`: a check sum of its changes up to that number
 //! - `CLOCK  seconds`: the group's time, from the master
+//! - `CHECK`: after new `HAVE` and `SUM` lines, asks the other side for its own
+//! - `CHECKED`: the end of that answer
 //! - `READY`: the end of the opening lines
 //! - `CHANGE  change-line`, in both directions
 //! - `ROSTER  list`: the allowed servers, from the master to the Backup Master only

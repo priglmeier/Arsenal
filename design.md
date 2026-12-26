@@ -83,6 +83,7 @@ Arsenal is a desktop launcher for an Arma Reforger dedicated server on Windows a
 ## 5. Sharing
 
 - The sharing runs inside Arsenal. Once it was set up it always starts with Arsenal, and it stops when Arsenal closes. Stop lasts until then. Changes from that time are sent later.
+- Sharing does not need a running game server. Changes are sent as they happen. Sync Now compares everything with every connected server and says who is missing.
 - The sharing log has every connection, each change sent and received, and every error. Log › Pesticide shows it.
 - The Pesticide files follow Pesticide's `Sharing_File_Format.md`. The Pesticide project owns that format.
 - All traffic between servers is encrypted. Private keys never leave their computer.
